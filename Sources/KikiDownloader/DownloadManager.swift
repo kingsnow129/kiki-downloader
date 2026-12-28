@@ -1479,6 +1479,11 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    func prioritizePlayback(_ id: UUID, offset: Int64) {
+        guard let index = index(for: id), items[index].status == .downloading else { return }
+        parallelTransfers[id]?.transfer.prioritize(offset: offset)
+    }
+
     private func startParallel(_ item: DownloadItem, segments: [DownloadSegment]) throws {
         guard let validator = item.validator, !validator.isEmpty else {
             throw DownloadFailure.invalidPartial

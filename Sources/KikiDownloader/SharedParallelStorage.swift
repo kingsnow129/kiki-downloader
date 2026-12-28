@@ -6,6 +6,18 @@ private struct SharedCheckpoint: Codable {
     let expected: Int64
     let segments: [DownloadSegment]
     let sizes: [Int64]
+    let ranges: [StoredRange]?
+}
+
+struct StoredRange: Codable, Equatable {
+    let start: Int64
+    let end: Int64
+}
+
+private struct PendingWrite {
+    let segment: Int
+    let offset: Int64
+    var data: Data
 }
 
 final class SharedParallelStorage {
@@ -13,15 +25,16 @@ final class SharedParallelStorage {
     private let segments: [DownloadSegment]
     private let file: FileHandle
     private(set) var sizes: [Int64]
-    private var buffers: [Data]
+    private(set) var ranges: [StoredRange]
+    private var pending: [PendingWrite] = []
     private var bufferedBytes = 0
     private let batchBytes: Int
 
     init(item: DownloadItem, segments: [DownloadSegment]) throws {
         self.item = item
         self.segments = segments
-        self.sizes = try Self.readSizes(item: item, segments: segments)
-        self.buffers = segments.map { _ in Data() }
+        self.ranges = try Self.readRanges(item: item, segments: segments)
+        self.sizes = Self.counts(ranges: ranges, segments: segments)
         self.batchBytes = Self.batchLimit(for: item.directory)
         if !FileManager.default.fileExists(atPath: item.partialURL.path) {
             guard FileManager.default.createFile(atPath: item.partialURL.path, contents: nil,
@@ -32,7 +45,7 @@ final class SharedParallelStorage {
         self.file = try FileHandle(forWritingTo: item.partialURL)
         do {
             if !FileManager.default.fileExists(atPath: item.checkpointURL.path) {
-                try saveCheckpoint(sizes)
+                try saveCheckpoint(ranges)
             }
         } catch {
             try file.close()
@@ -41,7 +54,19 @@ final class SharedParallelStorage {
     }
 
     static func readSizes(item: DownloadItem, segments: [DownloadSegment]) throws -> [Int64] {
+        counts(ranges: try readRanges(item: item, segments: segments), segments: segments)
+    }
+
+    static func readRanges(item: DownloadItem, segments: [DownloadSegment]) throws -> [StoredRange] {
+        try readRanges(item: item, segments: segments, retryIfCreated: true)
+    }
+
+    private static func readRanges(
+        item: DownloadItem, segments: [DownloadSegment], retryIfCreated: Bool
+    ) throws -> [StoredRange] {
         let manager = FileManager.default
+        let checkpointData = manager.fileExists(atPath: item.checkpointURL.path)
+            ? try Data(contentsOf: item.checkpointURL) : nil
         let hasFile = manager.fileExists(atPath: item.partialURL.path)
         let fileSize: Int64
         if hasFile {
@@ -51,49 +76,95 @@ final class SharedParallelStorage {
         } else {
             fileSize = 0
         }
-        guard manager.fileExists(atPath: item.checkpointURL.path) else {
+        guard let checkpointData else {
+            if fileSize > 0, retryIfCreated, manager.fileExists(atPath: item.checkpointURL.path) {
+                return try readRanges(item: item, segments: segments, retryIfCreated: false)
+            }
             guard fileSize == 0 else { throw SharedStorageError.invalidCheckpoint }
-            return segments.map { _ in 0 }
+            return []
         }
-        let checkpoint = try JSONDecoder().decode(SharedCheckpoint.self, from: Data(contentsOf: item.checkpointURL))
-        guard checkpoint.version == 1, checkpoint.validator == item.validator,
+        let checkpoint = try JSONDecoder().decode(SharedCheckpoint.self, from: checkpointData)
+        guard (checkpoint.version == 1 || checkpoint.version == 2), checkpoint.validator == item.validator,
               checkpoint.expected == item.expected, checkpoint.segments == segments,
               checkpoint.sizes.count == segments.count, fileSize <= item.expected else {
             throw SharedStorageError.invalidCheckpoint
         }
+        if checkpoint.version == 2 {
+            guard let ranges = checkpoint.ranges else { throw SharedStorageError.invalidCheckpoint }
+            var previous: Int64 = 0
+            for range in ranges {
+                guard range.start >= previous, range.start >= 0, range.end > range.start,
+                      range.end <= item.expected, hasFile, range.end <= fileSize else {
+                    throw SharedStorageError.invalidCheckpoint
+                }
+                previous = range.end
+            }
+            guard counts(ranges: ranges, segments: segments) == checkpoint.sizes else {
+                throw SharedStorageError.invalidCheckpoint
+            }
+            return ranges
+        }
+        var ranges: [StoredRange] = []
         for (index, segment) in segments.enumerated() {
             let size = checkpoint.sizes[index]
             guard size >= 0, size <= segment.end - segment.start + 1,
                   size == 0 || (hasFile && segment.start + size <= fileSize) else {
                 throw SharedStorageError.invalidCheckpoint
             }
+            if size > 0 { ranges.append(StoredRange(start: segment.start, end: segment.start + size)) }
         }
-        return checkpoint.sizes
+        return ranges
     }
 
     func append(_ data: Data, at index: Int) throws {
-        guard index >= 0, index < segments.count,
-              Int64(data.count) <= segments[index].end - segments[index].start + 1
-                - sizes[index] - Int64(buffers[index].count) else {
+        guard index >= 0, index < segments.count else { throw SharedStorageError.invalidCheckpoint }
+        let segment = segments[index]
+        var offset = segment.start
+        for range in ranges where range.start <= offset && range.end > offset { offset = range.end }
+        try append(data, atOffset: offset, segment: index)
+    }
+
+    func append(_ data: Data, atOffset offset: Int64, segment index: Int) throws {
+        guard index >= 0, index < segments.count, !data.isEmpty,
+              offset >= segments[index].start, offset <= segments[index].end,
+              Int64(data.count) <= segments[index].end - offset + 1 else {
             throw SharedStorageError.invalidCheckpoint
         }
-        buffers[index].append(data)
+        let end = offset + Int64(data.count)
+        guard !ranges.contains(where: { $0.start < end && offset < $0.end }) else {
+            throw SharedStorageError.invalidCheckpoint
+        }
+        if let position = pending.lastIndex(where: { $0.segment == index }),
+           pending[position].offset + Int64(pending[position].data.count) == offset {
+            pending[position].data.append(data)
+        } else {
+            pending.append(PendingWrite(segment: index, offset: offset, data: data))
+        }
+        ranges.append(StoredRange(start: offset, end: end))
+        ranges.sort { $0.start < $1.start }
+        var merged: [StoredRange] = []
+        for range in ranges {
+            if let last = merged.last, last.end == range.start {
+                merged[merged.count - 1] = StoredRange(start: last.start, end: range.end)
+            } else {
+                merged.append(range)
+            }
+        }
+        ranges = merged
+        sizes = Self.counts(ranges: ranges, segments: segments)
         bufferedBytes += data.count
         if bufferedBytes >= batchBytes { try flush() }
     }
 
     func flush() throws {
         guard bufferedBytes > 0 else { return }
-        var newSizes = sizes
-        for index in segments.indices where !buffers[index].isEmpty {
-            try file.seek(toOffset: UInt64(segments[index].start + sizes[index]))
-            try file.write(contentsOf: buffers[index])
-            newSizes[index] += Int64(buffers[index].count)
+        for write in pending {
+            try file.seek(toOffset: UInt64(write.offset))
+            try file.write(contentsOf: write.data)
         }
         try file.synchronize()
-        try saveCheckpoint(newSizes)
-        sizes = newSizes
-        buffers = segments.map { _ in Data() }
+        try saveCheckpoint(ranges)
+        pending.removeAll()
         bufferedBytes = 0
     }
 
@@ -107,11 +178,20 @@ final class SharedParallelStorage {
         try file.close()
     }
 
-    private func saveCheckpoint(_ sizes: [Int64]) throws {
+    private func saveCheckpoint(_ ranges: [StoredRange]) throws {
         guard let validator = item.validator else { throw SharedStorageError.invalidCheckpoint }
-        let checkpoint = SharedCheckpoint(version: 1, validator: validator, expected: item.expected,
-                                          segments: segments, sizes: sizes)
+        let checkpoint = SharedCheckpoint(version: 2, validator: validator, expected: item.expected,
+                                          segments: segments, sizes: Self.counts(ranges: ranges, segments: segments),
+                                          ranges: ranges)
         try JSONEncoder().encode(checkpoint).write(to: item.checkpointURL, options: .atomic)
+    }
+
+    private static func counts(ranges: [StoredRange], segments: [DownloadSegment]) -> [Int64] {
+        segments.map { segment in
+            ranges.reduce(0) { total, range in
+                total + max(0, min(range.end, segment.end + 1) - max(range.start, segment.start))
+            }
+        }
     }
 
     private static func batchLimit(for directory: URL) -> Int {

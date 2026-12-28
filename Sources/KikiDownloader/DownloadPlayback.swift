@@ -75,12 +75,9 @@ enum DownloadPlaybackRanges {
             }
             guard next == item.expected else { throw DownloadPlaybackError.invalidData }
             if item.sharedStorage == true {
-                let sizes = try SharedParallelStorage.readSizes(item: item, segments: segments)
-                return segments.indices.compactMap { index in
-                    let segment = segments[index]
-                    guard sizes[index] > 0 else { return nil }
-                    return PlaybackRegion(start: segment.start, end: segment.start + sizes[index],
-                                          url: item.partialURL, fileOffset: segment.start)
+                return try SharedParallelStorage.readRanges(item: item, segments: segments).map { range in
+                    PlaybackRegion(start: range.start, end: range.end,
+                                   url: item.partialURL, fileOffset: range.start)
                 }
             }
             return try segments.indices.compactMap { index in
@@ -107,15 +104,17 @@ final class PlaybackStream: @unchecked Sendable {
     private let initialValidator: String?
     private let initialSegments: [DownloadSegment]?
     private let initialSharedStorage: Bool?
+    private let requestPriority: ((Int64) -> Void)?
     private var failure: Error?
     private var waiting = false
 
-    init(item: DownloadItem) {
+    init(item: DownloadItem, requestPriority: ((Int64) -> Void)? = nil) {
         self.item = item
         size = item.expected
         initialValidator = item.validator
         initialSegments = item.segments
         initialSharedStorage = item.sharedStorage
+        self.requestPriority = requestPriority
     }
 
     func update(_ next: DownloadItem?) {
@@ -173,6 +172,7 @@ final class PlaybackStream: @unchecked Sendable {
 
     func read(at offset: Int64, into buffer: UnsafeMutableRawPointer, maximum: Int) throws -> Int {
         condition.lock()
+        var lastRequest = Date.distantPast
         defer {
             waiting = false
             condition.unlock()
@@ -182,6 +182,10 @@ final class PlaybackStream: @unchecked Sendable {
             if offset == item.expected { return 0 }
             guard let region = try DownloadPlaybackRanges.read(for: item, at: offset, maximum: maximum) else {
                 waiting = true
+                if Date().timeIntervalSince(lastRequest) >= 1 {
+                    lastRequest = Date()
+                    requestPriority?(offset)
+                }
                 _ = condition.wait(until: Date(timeIntervalSinceNow: 0.25))
                 continue
             }

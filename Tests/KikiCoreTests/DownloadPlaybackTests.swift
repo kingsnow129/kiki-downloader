@@ -5,6 +5,23 @@ import Foundation
 import Testing
 @testable import KikiDownloader
 
+private final class PlaybackPriorityRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var offsets: [Int64] = []
+
+    func record(_ offset: Int64) {
+        lock.lock()
+        offsets.append(offset)
+        lock.unlock()
+    }
+
+    var first: Int64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return offsets.first
+    }
+}
+
 @Suite(.serialized)
 @MainActor
 struct DownloadPlaybackTests {
@@ -155,7 +172,8 @@ struct DownloadPlaybackTests {
         }
         let library = prepared.library
         let instance = prepared.instance
-        let stream = PlaybackStream(item: download)
+        let requests = PlaybackPriorityRequests()
+        let stream = PlaybackStream(item: download, requestPriority: { requests.record($0) })
         let opaque = Unmanaged.passRetained(stream).toOpaque()
         let media = try library.media(instance: instance, opaque: opaque)
         let player = try #require(library.newPlayer(media))
@@ -174,6 +192,7 @@ struct DownloadPlaybackTests {
         #expect(library.play(player) == 0)
         try await Task.sleep(nanoseconds: 500_000_000)
         #expect(library.getTime(player) <= 0)
+        #expect(requests.first == 0)
         download.received = Int64(bytes.count)
         stream.update(download)
         var playbackStarted = false

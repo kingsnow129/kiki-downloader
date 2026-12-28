@@ -4,6 +4,112 @@ import Testing
 
 struct ParallelDownloadTests {
     @Test @MainActor
+    func playbackPrioritySurvivesPauseAndResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let server = Process()
+        let output = Pipe()
+        let log = root.appendingPathComponent("requests")
+        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        server.arguments = ["-u", "-c", """
+        import sys, time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        total = 16 * 1024 * 1024
+        block = bytes(range(256)) * 64
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested = self.headers.get('Range', '')
+                start, end = map(int, requested[6:].split('-'))
+                self.send_response(206)
+                self.send_header('ETag', '"v1"')
+                self.send_header('Content-Length', str(end - start + 1))
+                self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
+                self.end_headers()
+                with open(sys.argv[1], 'a') as log:
+                    log.write(requested + '\\n')
+                try:
+                    for offset in range(start, end + 1, len(block)):
+                        size = min(len(block), end + 1 - offset)
+                        rotated = offset % 256
+                        self.wfile.write((block[rotated:] + block[:rotated])[:size])
+                        self.wfile.flush()
+                        if requested != 'bytes=0-0': time.sleep(0.005)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            def log_message(self, format, *args): pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        print(server.server_port, flush=True)
+        server.serve_forever()
+        """, log.path]
+        server.standardOutput = output
+        try server.run()
+        defer { server.terminate(); server.waitUntilExit() }
+        var line = Data()
+        while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty, byte != Data([10]) {
+            line.append(byte)
+        }
+        let port = try #require(Int(String(decoding: line, as: UTF8.self)))
+        let state = root.appendingPathComponent("state")
+        let manager = DownloadManager(stateDirectory: state)
+        manager.directory = root
+        #expect(manager.add("http://127.0.0.1:\(port)/video.mp4"))
+        for _ in 0..<500 {
+            if manager.items.first?.sharedStorage == true, (manager.items.first?.received ?? 0) > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let item = try #require(manager.items.first)
+        #expect(item.sharedStorage == true)
+        let offset: Int64 = 7_340_123
+        let stream = PlaybackStream(item: item) { offset in
+            DispatchQueue.main.async { manager.prioritizePlayback(item.id, offset: offset) }
+        }
+        let reading = Task.detached {
+            var bytes = [UInt8](repeating: 0, count: 128)
+            let count = try bytes.withUnsafeMutableBytes {
+                try stream.read(at: offset, into: $0.baseAddress!, maximum: $0.count)
+            }
+            return Array(bytes.prefix(count))
+        }
+        defer { stream.stop() }
+        var available = false
+        for _ in 0..<300 {
+            if try DownloadPlaybackRanges.read(for: item, at: offset, maximum: 1) != nil {
+                available = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try #require(available)
+        #expect(try await reading.value == (0..<128).map { UInt8((Int(offset) + $0) % 256) })
+        let ranges = try SharedParallelStorage.readRanges(item: item, segments: try #require(item.segments))
+        #expect(ranges.contains { $0.start == offset })
+        let requests = try String(contentsOf: log, encoding: .utf8)
+        #expect(requests.contains("bytes=\(offset)-"))
+        manager.pause(item.id)
+        for _ in 0..<500 {
+            if manager.items.first?.status == .paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(manager.items.first?.status == .paused)
+        let saved = try #require(manager.items.first).received
+        let restored = DownloadManager(stateDirectory: state)
+        #expect(restored.items.first?.received == saved)
+        restored.resume(item.id)
+        for _ in 0..<1_000 {
+            if restored.items.first?.status == .completed || restored.items.first?.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let finished = try #require(restored.items.first)
+        #expect(finished.status == .completed, "\(finished.error ?? "")")
+        let destination = try #require(finished.destination)
+        let block = Data((0...255).map(UInt8.init))
+        var expected = Data()
+        for _ in 0..<65_536 { expected.append(block) }
+        #expect(try Data(contentsOf: destination) == expected)
+    }
+
+    @Test @MainActor
     func parallelResumeAndFallback() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -222,6 +328,42 @@ struct ParallelDownloadTests {
         #expect(throws: (any Error).self) {
             try SharedParallelStorage.readSizes(item: item, segments: segments)
         }
+    }
+
+    @Test
+    func legacyCheckpointMigratesAndRestoresOutOfOrderRanges() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var item = DownloadItem(id: UUID(), url: URL(string: "https://example.com/file")!,
+                                directory: directory, name: "video.mp4")
+        let segments = [DownloadSegment(start: 0, end: 3), DownloadSegment(start: 4, end: 7)]
+        item.status = .paused
+        item.expected = 8
+        item.validator = "\"v1\""
+        item.segments = segments
+        item.sharedStorage = true
+        try Data([1, 2, 0, 0, 5]).write(to: item.partialURL)
+        let oldCheckpoint: [String: Any] = [
+            "version": 1, "validator": "\"v1\"", "expected": 8,
+            "segments": [["start": 0, "end": 3], ["start": 4, "end": 7]],
+            "sizes": [2, 1]
+        ]
+        try JSONSerialization.data(withJSONObject: oldCheckpoint).write(to: item.checkpointURL)
+        let storage = try SharedParallelStorage(item: item, segments: segments)
+        try storage.append(Data([7, 8]), atOffset: 6, segment: 1)
+        #expect(try DownloadPlaybackRanges.read(for: item, at: 6, maximum: 2) == nil)
+        try storage.close(flushPending: true)
+        let restored = try SharedParallelStorage(item: item, segments: segments)
+        #expect(restored.sizes == [2, 3])
+        let read = try #require(try DownloadPlaybackRanges.read(for: item, at: 6, maximum: 2))
+        #expect(read.offset == 6 && read.length == 2)
+        #expect(try DownloadPlaybackRanges.read(for: item, at: 5, maximum: 1) == nil)
+        try restored.append(Data([3, 4]), atOffset: 2, segment: 0)
+        try restored.append(Data([6]), atOffset: 5, segment: 1)
+        try restored.close(flushPending: true)
+        #expect(try Data(contentsOf: item.partialURL) == Data([1, 2, 3, 4, 5, 6, 7, 8]))
+        #expect(try SharedParallelStorage.readSizes(item: item, segments: segments) == [4, 4])
     }
 
     @Test @MainActor

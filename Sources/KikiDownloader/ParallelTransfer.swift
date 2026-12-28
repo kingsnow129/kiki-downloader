@@ -31,6 +31,7 @@ private final class SegmentTransfer {
     var written: Int64
     var lastSync: Int64
     var file: FileHandle?
+    var reprioritized = false
 
     init(task: URLSessionDataTask, index: Int, start: Int64, end: Int64, written: Int64) {
         self.task = task
@@ -58,6 +59,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private var sharedStorage: SharedParallelStorage?
     private var storageFailure = false
     private var flushTimer: DispatchSourceTimer?
+    private var priorityOffsets: [Int: Int64] = [:]
 
     init(item: DownloadItem, segments: [DownloadSegment], validator: String,
          configuration: URLSessionConfiguration = .default,
@@ -101,6 +103,10 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 }
                 self.notifyProgress()
                 for (index, segment) in self.segments.enumerated() {
+                    if self.sharedStorage != nil {
+                        self.startSharedSegment(index, preferred: nil)
+                        continue
+                    }
                     let written = self.sizes[index]
                     guard written < segment.end - segment.start + 1 else { continue }
                     let start = segment.start + written
@@ -123,6 +129,56 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     func pause() { requestStop(.paused) }
     func cancel() { requestStop(.cancelled) }
+
+    func prioritize(offset: Int64) {
+        queue.addOperation {
+            guard !self.ended, self.stopping == nil, let storage = self.sharedStorage,
+                  let index = self.segments.firstIndex(where: { $0.start <= offset && offset <= $0.end }) else {
+                return
+            }
+            do {
+                try storage.flush()
+            } catch {
+                self.storageFailure = true
+                self.stopAll(.failed("保存共写文件失败：\(error.localizedDescription)"))
+                return
+            }
+            guard !storage.ranges.contains(where: { $0.start <= offset && offset < $0.end }) else { return }
+            self.priorityOffsets[index] = offset
+            if let transfer = self.active.values.first(where: { $0.index == index }) {
+                if transfer.start + transfer.written != offset {
+                    transfer.reprioritized = true
+                    transfer.task.cancel()
+                }
+            } else {
+                self.startSharedSegment(index, preferred: offset)
+            }
+        }
+    }
+
+    private func startSharedSegment(_ index: Int, preferred: Int64?) {
+        guard let storage = sharedStorage, stopping == nil,
+              !active.values.contains(where: { $0.index == index }) else { return }
+        let segment = segments[index]
+        var start = preferred ?? segment.start
+        if start < segment.start || start > segment.end { start = segment.start }
+        for range in storage.ranges {
+            if range.start <= start && start < range.end { start = range.end }
+        }
+        if start > segment.end {
+            if preferred != nil { startSharedSegment(index, preferred: nil) }
+            return
+        }
+        let end = min(segment.end, (storage.ranges.first(where: { $0.start > start })?.start ?? (segment.end + 1)) - 1)
+        var request = URLRequest(url: item.url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        request.setValue(validator, forHTTPHeaderField: "If-Range")
+        let task = session.dataTask(with: request)
+        active[task.taskIdentifier] = SegmentTransfer(task: task, index: index, start: start, end: end, written: 0)
+        priorityOffsets[index] = nil
+        task.resume()
+    }
 
     private func requestStop(_ reason: ParallelResult) {
         queue.addOperation {
@@ -267,12 +323,14 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard let transfer = active[dataTask.taskIdentifier], stopping == nil else { return }
         do {
-            guard Int64(data.count) <= segments[transfer.index].end - segments[transfer.index].start + 1
-                    - transfer.written else {
+            let remaining = sharedStorage != nil
+                ? transfer.end - transfer.start + 1 - transfer.written
+                : segments[transfer.index].end - segments[transfer.index].start + 1 - transfer.written
+            guard Int64(data.count) <= remaining else {
                 throw ParallelError.invalidFile
             }
             if let storage = sharedStorage {
-                try storage.append(data, at: transfer.index)
+                try storage.append(data, atOffset: transfer.start + transfer.written, segment: transfer.index)
             } else {
                 guard let file = transfer.file else { throw ParallelError.invalidFile }
                 try file.write(contentsOf: data)
@@ -282,7 +340,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 }
             }
             transfer.written += Int64(data.count)
-            sizes[transfer.index] = transfer.written
+            sizes = sharedStorage?.sizes ?? sizes
+            if sharedStorage == nil { sizes[transfer.index] = transfer.written }
             if Date().timeIntervalSince(lastUpdate) >= 0.2 {
                 lastUpdate = Date()
                 notifyProgress()
@@ -304,11 +363,17 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         }
         active[task.taskIdentifier] = nil
         if stopping == nil {
-            if let error {
+            if transfer.reprioritized {
+                startSharedSegment(transfer.index, preferred: priorityOffsets[transfer.index])
+            } else if let error {
                 stopAll(isRetryableConnectionError(error)
                     ? .connectionFailed(error.localizedDescription) : .failed(error.localizedDescription))
-            } else if transfer.written != segments[transfer.index].end - segments[transfer.index].start + 1 {
+            } else if transfer.written != (sharedStorage != nil
+                ? transfer.end - transfer.start + 1
+                : segments[transfer.index].end - segments[transfer.index].start + 1) {
                 stopAll(.failed("分片下载不完整。"))
+            } else if sharedStorage != nil {
+                startSharedSegment(transfer.index, preferred: priorityOffsets[transfer.index])
             }
         }
         notifyProgress()

@@ -304,7 +304,9 @@ private final class VLCPlaybackController: ObservableObject {
             guard let item = manager.items.first(where: { $0.id == id }), DownloadPlaybackRanges.canPlay(item) else {
                 throw DownloadPlaybackError.unavailable
             }
-            let stream = PlaybackStream(item: item)
+            let stream = PlaybackStream(item: item) { [weak manager, id] offset in
+                DispatchQueue.main.async { manager?.prioritizePlayback(id, offset: offset) }
+            }
             self.stream = stream
             videoView = view
             subscription = manager.$items.sink { [weak stream, id] items in
