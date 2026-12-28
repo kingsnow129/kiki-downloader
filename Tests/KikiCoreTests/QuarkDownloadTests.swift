@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 @testable import KikiDownloader
@@ -64,6 +65,113 @@ private final class ShareAssetProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private final class PlaybackCloudProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var ranges: [String] = []
+    private let lock = NSLock()
+    private var stopped = false
+    private static let total = 16 * 1024 * 1024
+
+    static func recordedRanges() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return ranges
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.path.hasPrefix("/playback") == true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let validHeaders = CloudProvider.allCases.contains {
+            request.value(forHTTPHeaderField: "Referer") == $0.referer
+                && request.value(forHTTPHeaderField: "User-Agent") == $0.userAgent
+        }
+        guard validHeaders else {
+            client?.urlProtocol(self, didFailWithError: URLError(.userAuthenticationRequired))
+            return
+        }
+        let cookie = request.value(forHTTPHeaderField: "Cookie")
+        guard (url.host == "dl-pc-zb.drive.quark.cn" && cookie?.contains("__pus=test-auth") == true)
+                || (url.host == "assets.example.test" && cookie == nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.userAuthenticationRequired))
+            return
+        }
+        let range = request.value(forHTTPHeaderField: "Range")
+        let rejected = url.path == "/playback-rejected" && range != nil && range != "bytes=0-0"
+        let limited = url.path == "/playback-probe-429" && range == "bytes=0-0"
+        if rejected || limited {
+            let response = HTTPURLResponse(url: url, statusCode: rejected ? 412 : 429, httpVersion: nil,
+                                           headerFields: ["Content-Length": "0"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        var start = 0
+        var end = Self.total - 1
+        if let range, url.path != "/playback-no-range" {
+            let parts = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 2, let first = Int(parts[0]), let last = Int(parts[1]),
+                  first >= 0, last >= first, last < Self.total,
+                  request.value(forHTTPHeaderField: "If-Range") == "\"v1\"" else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            start = first
+            end = last
+            Self.lock.lock()
+            Self.ranges.append(range)
+            Self.lock.unlock()
+        }
+        let partial = range != nil && url.path != "/playback-no-range"
+        var headers = ["Content-Length": "\(end - start + 1)", "ETag": "\"v1\""]
+        if partial {
+            let total = url.path == "/playback-wrong-range" ? Self.total - 1 : Self.total
+            headers["Content-Range"] = "bytes \(start)-\(end)/\(total)"
+        }
+        let responseURL = url.path == "/playback-changed-resource" && partial && range != "bytes=0-0"
+            ? URL(string: "\(url.absoluteString)?different-file")! : url
+        let response = HTTPURLResponse(url: responseURL, statusCode: partial ? 206 : 200,
+                                       httpVersion: nil, headerFields: headers)!
+        if url.path == "/playback-delayed-probe", range == "bytes=0-0" {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [self] in
+                lock.lock()
+                let active = !stopped
+                lock.unlock()
+                guard active else { return }
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                send(from: start, through: end)
+            }
+        } else {
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            send(from: start, through: end)
+        }
+    }
+
+    private func send(from offset: Int, through end: Int) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.005) { [self] in
+            lock.lock()
+            let active = !stopped
+            lock.unlock()
+            guard active else { return }
+            let count = min(16_384, end - offset + 1)
+            let data = Data((0..<count).map { UInt8((offset + $0) % 256) })
+            client?.urlProtocol(self, didLoad: data)
+            if offset + count > end {
+                client?.urlProtocolDidFinishLoading(self)
+            } else {
+                send(from: offset + count, through: end)
+            }
+        }
+    }
+
+    override func stopLoading() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+}
+
 private actor FakeShareService: CloudDownloadService {
     enum BeginFailure { case none, capacity, ambiguous, http, throttled }
     enum AlternateMode { case same, success, rejected, error }
@@ -90,6 +198,7 @@ private actor FakeShareService: CloudDownloadService {
     var delayCleanup = false
     var returnedCopyID = "copied-file"
     var assetHost = "assets.example.test"
+    var playbackPath: String?
     var sourceCalls = 0
     var directCalls = 0
     var beginCalls = 0
@@ -100,6 +209,8 @@ private actor FakeShareService: CloudDownloadService {
     var alternateCalls = 0
     var refreshCalls = 0
     var deletedIDs: [String] = []
+
+    func usePlaybackPath(_ path: String) { playbackPath = path }
 
     func configure(directForbidden: Bool = false, directFailure: Bool = false,
                    beginFailure: BeginFailure = .none, failPoll: Bool = false,
@@ -155,7 +266,7 @@ private actor FakeShareService: CloudDownloadService {
             throw RateLimitError(retryAfter: nil, message: "请求频繁")
         }
         if directFailure { throw CloudError.requestFailed("免转存不可用") }
-        return URL(string: "https://\(assetHost)/\(directForbidden ? "forbidden" : "direct")")!
+        return URL(string: "https://\(assetHost)\(playbackPath ?? (directForbidden ? "/forbidden" : "/direct"))")!
     }
     func createTemporaryDirectory(name: String) async throws -> String {
         folderCalls += 1
@@ -185,6 +296,7 @@ private actor FakeShareService: CloudDownloadService {
         if fileID == "missing-copy" { throw XunleiDriveService.MissingItem() }
         guard fileID == "copied-file" || fileID == "shared-file" else { throw CloudError.invalidResponse }
         if failStoredLink { throw CloudServiceError.http(400, 23018) }
+        if let playbackPath { return URL(string: "https://\(assetHost)\(playbackPath)")! }
         let path = slowStored ? "slow" : failStoredConnection ? "connection-failure"
             : needsSession ? "needs-session" : rejectStoredDownload ? "rejected" : failStored ? "forbidden" : "copied"
         return URL(string: "https://\(assetHost)/\(path)")!
@@ -238,7 +350,7 @@ private struct ShareFixture {
     let entry: CloudFileEntry
 
     init(service: FakeShareService = FakeShareService(), root: URL? = nil,
-         provider: CloudProvider = .quark) throws {
+         provider: CloudProvider = .quark, size: Int64 = 7, name: String = "original.txt") throws {
         self.root = root ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: self.root, withIntermediateDirectories: true)
         self.service = service
@@ -259,9 +371,9 @@ private struct ShareFixture {
         let link = provider == .tianyi ? provider.definition.shareURL(id: "abc123")
             : "https://\(provider.webHost)/s/abc123"
         reference = try CloudShareReference(input: link, passcode: "")
-        entry = try JSONDecoder().decode(CloudFileEntry.self, from: Data(
-            #"{"fid":"shared-file","file_name":"original.txt","size":7,"dir":false,"share_fid_token":"token"}"#.utf8
-        ))
+        entry = try JSONDecoder().decode(CloudFileEntry.self, from: JSONSerialization.data(withJSONObject: [
+            "fid": "shared-file", "file_name": name, "size": size, "dir": false, "share_fid_token": "token"
+        ]))
     }
 
     func add() throws -> UUID {
@@ -270,16 +382,234 @@ private struct ShareFixture {
     }
 
     func wait(_ id: UUID, until predicate: (DownloadItem) -> Bool) async throws -> DownloadItem {
-        for _ in 0..<200 {
+        for _ in 0..<500 {
             if let item = manager.items.first(where: { $0.id == id }), predicate(item) { return item }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        throw CloudError.requestFailed("等待测试任务超时")
+        let item = manager.items.first { $0.id == id }
+        throw CloudError.requestFailed("等待测试任务超时：\(item?.status.label ?? "已移除")，"
+            + "\(item?.received ?? 0)/\(item?.expected ?? 0)，共写 \(item?.sharedStorage == true)，\(item?.error ?? "")")
     }
 }
 
 @Suite
 struct QuarkDownloadTests {
+    @Test(arguments: [CloudProvider.quark, .xunlei], [false, true])
+    @MainActor
+    func cloudPlaybackPrioritizesAndResumesPersistedRanges(provider: CloudProvider, isDrive: Bool) async throws {
+        let service = FakeShareService()
+        if provider == .quark { await service.configure(assetHost: "dl-pc-zb.drive.quark.cn") }
+        await service.usePlaybackPath("/playback")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, provider: provider, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let cookies: [CloudCookie]
+        if provider == .quark {
+            let cookie = try #require(HTTPCookie(properties: [
+                .name: "__pus", .value: "test-auth", .domain: ".quark.cn", .path: "/", .secure: "TRUE"
+            ]))
+            cookies = [CloudCookie(cookie)]
+        } else {
+            cookies = []
+        }
+        let account = CloudAccount(id: "original", name: "Original", cookies: cookies, provider: provider)
+        fixture.manager.cloudAccountLookup = { $0 == account.id ? account : nil }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id: UUID
+        if isDrive {
+            let files = [CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])]
+            #expect(fixture.manager.addDriveFiles(files, accountID: "original", provider: provider))
+            id = try #require(fixture.manager.items.first?.id)
+        } else {
+            id = try fixture.add()
+        }
+        let initial = try await fixture.wait(id) { $0.expected == size && $0.received > 0 }
+        let stream = PlaybackStream(item: initial) { offset in
+            DispatchQueue.main.async { fixture.manager.prioritizePlayback(id, offset: offset) }
+        }
+        let subscription = fixture.manager.$items.sink { items in
+            stream.update(items.first { $0.id == id })
+        }
+        defer { subscription.cancel(); stream.stop() }
+        let offset: Int64 = 7_340_123
+        let reading = Task.detached {
+            var bytes = [UInt8](repeating: 0, count: 128)
+            let count = try bytes.withUnsafeMutableBytes {
+                try stream.read(at: offset, into: $0.baseAddress!, maximum: $0.count)
+            }
+            return Array(bytes.prefix(count))
+        }
+        var available = false
+        for _ in 0..<500 {
+            if let item = fixture.manager.items.first, item.sharedStorage == true,
+               try DownloadPlaybackRanges.read(for: item, at: offset, maximum: 1) != nil {
+                available = true
+                break
+            }
+            if fixture.manager.items.first?.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try #require(available, "\(fixture.manager.items.first?.error ?? "")")
+        #expect(try await reading.value == (0..<128).map { UInt8((Int(offset) + $0) % 256) })
+        #expect(PlaybackCloudProtocol.recordedRanges().contains { $0.hasPrefix("bytes=\(offset)-") })
+        fixture.manager.pause(id)
+        let paused = try await fixture.wait(id) { $0.status == .paused }
+        #expect(paused.sharedStorage == true)
+        let restored = try ShareFixture(service: service, root: fixture.root, provider: provider,
+                                        size: size, name: "video.mp4")
+        restored.manager.cloudAccountLookup = { $0 == account.id ? account : nil }
+        restored.manager.shareSessionConfiguration = fixture.manager.shareSessionConfiguration
+        #expect(restored.manager.items.first?.received == paused.received)
+        if provider == .quark {
+            await service.usePlaybackPath("/playback-new-link")
+            restored.manager.resume(id)
+            let failed = try await restored.wait(id) { $0.status == .failed }
+            #expect(failed.canResumeFailed)
+            #expect(failed.error?.contains("地址已改变") == true)
+            #expect(failed.received == paused.received)
+            #expect(FileManager.default.fileExists(atPath: failed.checkpointURL.path))
+            await service.usePlaybackPath("/playback")
+        }
+        restored.manager.resume(id)
+        let completed = try await restored.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        let url = try #require(completed.destination)
+        var expected = Data()
+        let block = Data((0...255).map(UInt8.init))
+        for _ in 0..<65_536 { expected.append(block) }
+        #expect(try Data(contentsOf: url) == expected)
+        if isDrive { #expect(await service.deletedIDs.isEmpty) }
+    }
+
+    @Test
+    func cloudPlaybackProbeScopesRedirectCredentials() throws {
+        let cookie = try #require(HTTPCookie(properties: [
+            .name: "__pus", .value: "test-auth", .domain: ".drive.quark.cn", .path: "/", .secure: "TRUE"
+        ]))
+        let jar = try CloudCookieJar(provider: .quark, saved: [CloudCookie(cookie)],
+                                     storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+        let url = try #require(URL(string: "https://dl-pc-zb.drive.quark.cn/video"))
+        let probe = CloudPlaybackProbe(url: url, cookies: jar, validator: "\"v1\"", expected: 100,
+                                       configuration: .ephemeral) { _ in }
+        defer { probe.cancel() }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: url)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: nil))
+        var proposed = URLRequest(url: try #require(URL(string: "https://external.example.test/video")))
+        proposed.setValue("private", forHTTPHeaderField: "Cookie")
+        proposed.setValue("private", forHTTPHeaderField: "Authorization")
+        var result: URLRequest?
+        probe.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: proposed) {
+            result = $0
+        }
+        let redirected = try #require(result)
+        #expect(redirected.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(redirected.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(redirected.value(forHTTPHeaderField: "Range") == "bytes=0-0")
+        #expect(redirected.value(forHTTPHeaderField: "If-Range") == "\"v1\"")
+    }
+
+    @Test(arguments: ["/playback-no-range", "/playback-wrong-range", "/playback-probe-429"])
+    @MainActor
+    func cloudPlaybackKeepsSequentialDownloadWhenRangeIsUnsupported(path: String) async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath(path)
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        _ = try await fixture.wait(id) { $0.expected == size && $0.received > 0 }
+        fixture.manager.prioritizePlayback(id, offset: size - 100)
+        let item = try await fixture.wait(id) { $0.notice?.contains("无法优先下载") == true }
+        #expect(item.status == .downloading)
+        #expect(item.segments == nil)
+        if path == "/playback-probe-429" { #expect(item.retryNotBefore != nil) }
+        fixture.manager.pause(id)
+        _ = try await fixture.wait(id) { $0.status == .paused }
+    }
+
+    @Test @MainActor
+    func cloudPlaybackPreservesPartialWhenResourceIdentityChanges() async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath("/playback-changed-resource")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        let initial = try await fixture.wait(id) { $0.expected == size && $0.received > 0 }
+        fixture.manager.prioritizePlayback(id, offset: size - 100)
+        let failed = try await fixture.wait(id) { $0.status == .failed }
+        #expect(failed.error?.contains("地址已改变") == true)
+        #expect(failed.sharedStorage == true)
+        #expect(failed.destination == nil)
+        #expect(FileManager.default.fileExists(atPath: failed.partialURL.path))
+        #expect(try SharedParallelStorage.readSizes(item: failed, segments: #require(failed.segments)).reduce(0, +)
+                >= initial.received)
+    }
+
+    @Test @MainActor
+    func cloudPlaybackPreservesDirectShareAfterRejection() async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath("/playback-rejected")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        _ = try await fixture.wait(id) { $0.expected == size && $0.received > 0 }
+        fixture.manager.prioritizePlayback(id, offset: size - 100)
+        let failed = try await fixture.wait(id) { $0.status == .failed }
+        #expect(failed.cloudShare?.phase == .direct)
+        #expect(failed.canResumeFailed)
+        #expect(failed.error?.contains("未完成文件已保留") == true)
+        #expect(FileManager.default.fileExists(atPath: failed.checkpointURL.path))
+        #expect(await service.beginCalls == 0)
+    }
+
+    @Test @MainActor
+    func cloudPlaybackClosingCancelsPendingProbe() async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath("/playback-delayed-probe")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        _ = try await fixture.wait(id) { $0.expected == size && $0.received > 0 }
+        fixture.manager.prioritizePlayback(id, offset: size - 100)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        fixture.manager.cancelPlaybackPriority(id)
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let item = try #require(fixture.manager.items.first)
+        #expect(item.status == .downloading)
+        #expect(item.segments == nil)
+        fixture.manager.pause(id)
+        _ = try await fixture.wait(id) { $0.status == .paused }
+    }
+
     @Test @MainActor
     func newTransferPassesCreatedDirectoryToStoredLink() async throws {
         let service = FakeShareService()

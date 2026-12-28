@@ -240,9 +240,7 @@ struct DownloadTasksView: View {
     private func actions(for items: [DownloadItem]) -> some View {
         let running = items.filter { $0.status == .downloading || $0.status == .waitingRetry }
         let paused = items.filter { $0.status == .paused }
-        let resumable = paused + items.filter {
-            $0.status == .failed && $0.cloudShare?.phase == .copied && $0.cloudShare?.copiedFileID != nil
-        }
+        let resumable = paused + items.filter(\.canResumeFailed)
         let retryable = items.filter { ($0.status == .failed || $0.status == .cancelled) && !manager.isCleaningCopy($0.id) }
         if !running.isEmpty {
             Button("暂停（\(running.count)）") { for item in running { manager.pause(item.id) } }

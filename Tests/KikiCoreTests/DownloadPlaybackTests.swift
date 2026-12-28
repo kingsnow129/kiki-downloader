@@ -8,6 +8,7 @@ import Testing
 private final class PlaybackPriorityRequests: @unchecked Sendable {
     private let lock = NSLock()
     private var offsets: [Int64] = []
+    private var probes: [(Int64, Int64)] = []
 
     func record(_ offset: Int64) {
         lock.lock()
@@ -15,10 +16,22 @@ private final class PlaybackPriorityRequests: @unchecked Sendable {
         lock.unlock()
     }
 
+    func recordProbe(_ offset: Int64, end: Int64) {
+        lock.lock()
+        probes.append((offset, end))
+        lock.unlock()
+    }
+
     var first: Int64? {
         lock.lock()
         defer { lock.unlock() }
         return offsets.first
+    }
+
+    var firstProbe: (Int64, Int64)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return probes.first
     }
 }
 
@@ -122,6 +135,66 @@ struct DownloadPlaybackTests {
         #expect(throws: (any Error).self) { try stream.check() }
     }
 
+    @Test
+    func localPlaybackServesOnlyAuthorizedRanges() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var download = item(in: root)
+        download.received = 8
+        try Data("abcdefgh".utf8).write(to: download.partialURL)
+        let stream = PlaybackStream(item: download)
+        let server = try LocalPlaybackHTTP(stream: stream)
+        defer { server.stop(); stream.stop() }
+        let url = try await withCheckedThrowingContinuation { continuation in
+            server.start { continuation.resume(with: $0) }
+        }
+        #expect(url.host == "127.0.0.1")
+        var request = URLRequest(url: url)
+        request.setValue("bytes=2-4", forHTTPHeaderField: "Range")
+        let (body, response) = try await URLSession.shared.data(for: request)
+        let http = try #require(response as? HTTPURLResponse)
+        #expect(http.statusCode == 206)
+        #expect(http.value(forHTTPHeaderField: "Content-Range") == "bytes 2-4/8")
+        #expect(body == Data("cde".utf8))
+        request.setValue("bytes=-2", forHTTPHeaderField: "Range")
+        let (tail, _) = try await URLSession.shared.data(for: request)
+        #expect(tail == Data("gh".utf8))
+        request.setValue("bytes=8-", forHTTPHeaderField: "Range")
+        let (_, invalid) = try await URLSession.shared.data(for: request)
+        #expect((invalid as? HTTPURLResponse)?.statusCode == 416)
+        var unauthorized = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        unauthorized.path = "/wrong"
+        let (_, denied) = try await URLSession.shared.data(from: try #require(unauthorized.url))
+        #expect((denied as? HTTPURLResponse)?.statusCode == 404)
+    }
+
+    @Test
+    func localPlaybackSeparatesProbeFromPlaybackPriority() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let download = item(in: root, expected: 16 * 1024 * 1024)
+        try Data().write(to: download.partialURL)
+        let requests = PlaybackPriorityRequests()
+        let stream = PlaybackStream(item: download, requestPriority: { requests.record($0) },
+                                    requestProbe: { requests.recordProbe($0, end: $1) })
+        let server = try LocalPlaybackHTTP(stream: stream)
+        defer { server.stop(); stream.stop() }
+        let url = try await withCheckedThrowingContinuation { continuation in
+            server.start { continuation.resume(with: $0) }
+        }
+        var request = URLRequest(url: url)
+        request.setValue("bytes=15728640-15728650", forHTTPHeaderField: "Range")
+        let task = Task { try await URLSession.shared.data(for: request) }
+        defer { task.cancel() }
+        for _ in 0..<100 {
+            if requests.firstProbe != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(requests.first == nil)
+        #expect(requests.firstProbe?.0 == 15_728_640)
+        #expect(requests.firstProbe?.1 == 15_728_650)
+    }
+
     private func makeVideo(at url: URL) async throws {
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -162,7 +235,9 @@ struct DownloadPlaybackTests {
         try await makeVideo(at: video)
         let bytes = try Data(contentsOf: video)
         var download = item(in: root, expected: Int64(bytes.count))
-        try bytes.write(to: download.partialURL)
+        download.cloudDrive = CloudDriveDownloadState(accountID: "test", fileID: "video",
+                                                      fileSize: download.expected, provider: .quark)
+        try Data().write(to: download.partialURL)
         let bundlePath = try #require(ProcessInfo.processInfo.environment["KIKI_TEST_VLC_APP"])
         let preparation = VLCPreparation(bundle: URL(fileURLWithPath: bundlePath))
         let prepared = try await withCheckedThrowingContinuation { continuation in
@@ -174,14 +249,18 @@ struct DownloadPlaybackTests {
         let instance = prepared.instance
         let requests = PlaybackPriorityRequests()
         let stream = PlaybackStream(item: download, requestPriority: { requests.record($0) })
-        let opaque = Unmanaged.passRetained(stream).toOpaque()
-        let media = try library.media(instance: instance, opaque: opaque)
+        let server = try LocalPlaybackHTTP(stream: stream)
+        defer { server.stop() }
+        let url = try await withCheckedThrowingContinuation { continuation in
+            server.start { continuation.resume(with: $0) }
+        }
+        let media = try library.media(instance: instance, url: url)
         let player = try #require(library.newPlayer(media))
         _ = NSApplication.shared
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
         library.setView(player, Unmanaged.passUnretained(view).toOpaque())
         let cleanup = VLCCleanup(library: library, player: player, media: media, instance: instance,
-                                 opaque: opaque, view: view)
+                                 view: view)
         var cleaning = false
         defer {
             if !cleaning {
@@ -193,6 +272,22 @@ struct DownloadPlaybackTests {
         try await Task.sleep(nanoseconds: 500_000_000)
         #expect(library.getTime(player) <= 0)
         #expect(requests.first == 0)
+        let boundary = Int64(bytes.count) / 4
+        let segments = (0..<4).map { index in
+            DownloadSegment(start: Int64(index) * boundary,
+                            end: index == 3 ? Int64(bytes.count) - 1 : Int64(index + 1) * boundary - 1)
+        }
+        try SharedParallelStorage.checkpointPrefix(item: download, segments: segments, length: 0)
+        download.segments = segments
+        download.sharedStorage = true
+        download.parallelDisabled = false
+        stream.update(download)
+        let storage = try SharedParallelStorage(item: download, segments: segments)
+        for (index, segment) in segments.enumerated() {
+            let data = bytes.subdata(in: Int(segment.start)..<Int(segment.end + 1))
+            try storage.append(data, atOffset: segment.start, segment: index)
+        }
+        try storage.close(flushPending: true)
         download.received = Int64(bytes.count)
         stream.update(download)
         var playbackStarted = false

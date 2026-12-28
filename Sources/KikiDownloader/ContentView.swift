@@ -1327,7 +1327,7 @@ struct DownloadRow: View {
                         Button("确认已清理") { confirmCopyRemoved() }
                     }
                 case .failed, .cancelled:
-                    if item.status == .failed, item.cloudShare?.phase == .copied && item.cloudShare?.copiedFileID != nil {
+                    if item.canResumeFailed {
                         Button("继续") { manager.resume(item.id) }
                             .help("保留现有进度并重新获取下载链接；能否续传取决于服务器。")
                     }

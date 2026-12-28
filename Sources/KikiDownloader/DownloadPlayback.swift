@@ -102,19 +102,18 @@ final class PlaybackStream: @unchecked Sendable {
     private var item: DownloadItem
     let size: Int64
     private let initialValidator: String?
-    private let initialSegments: [DownloadSegment]?
-    private let initialSharedStorage: Bool?
     private let requestPriority: ((Int64) -> Void)?
+    private let requestProbe: ((Int64, Int64) -> Void)?
     private var failure: Error?
-    private var waiting = false
+    private var waitingCount = 0
 
-    init(item: DownloadItem, requestPriority: ((Int64) -> Void)? = nil) {
+    init(item: DownloadItem, requestPriority: ((Int64) -> Void)? = nil,
+         requestProbe: ((Int64, Int64) -> Void)? = nil) {
         self.item = item
         size = item.expected
         initialValidator = item.validator
-        initialSegments = item.segments
-        initialSharedStorage = item.sharedStorage
         self.requestPriority = requestPriority
+        self.requestProbe = requestProbe
     }
 
     func update(_ next: DownloadItem?) {
@@ -126,9 +125,18 @@ final class PlaybackStream: @unchecked Sendable {
             condition.broadcast()
             return
         }
-        if next.status != .completed && (next.validator != initialValidator || next.segments != initialSegments
-                                         || next.sharedStorage != initialSharedStorage) {
+        if next.status != .completed && next.validator != initialValidator {
             failure = DownloadPlaybackError.changed
+        } else if next.status != .completed && (next.segments != item.segments
+                                                || next.sharedStorage != item.sharedStorage) {
+            let migrating = item.isCloudTask && item.segments == nil && item.sharedStorage != true
+                && next.sharedStorage == true && next.segments != nil
+            let prefix = next.segments.flatMap { try? SharedParallelStorage.readRanges(item: next, segments: $0).first }
+            if migrating, item.received == 0 || (prefix?.start == 0 && (prefix?.end ?? 0) >= item.received) {
+                item = next
+            } else {
+                failure = DownloadPlaybackError.changed
+            }
         } else if [.cancelled, .cancelling, .failed].contains(next.status) {
             failure = DownloadPlaybackError.unavailable
         } else {
@@ -161,7 +169,7 @@ final class PlaybackStream: @unchecked Sendable {
     var isWaiting: Bool {
         condition.lock()
         defer { condition.unlock() }
-        return waiting
+        return waitingCount > 0
     }
 
     func check() throws {
@@ -170,26 +178,36 @@ final class PlaybackStream: @unchecked Sendable {
         if let failure { throw failure }
     }
 
-    func read(at offset: Int64, into buffer: UnsafeMutableRawPointer, maximum: Int) throws -> Int {
+    func prioritize(at offset: Int64, probeEnd: Int64? = nil) {
+        if let probeEnd, let requestProbe { requestProbe(offset, probeEnd) }
+        else { requestPriority?(offset) }
+    }
+
+    func read(at offset: Int64, into buffer: UnsafeMutableRawPointer, maximum: Int,
+              cancelled: (() -> Bool)? = nil, probeEnd: Int64? = nil) throws -> Int {
         condition.lock()
         var lastRequest = Date.distantPast
+        var waiting = false
         defer {
-            waiting = false
+            if waiting { waitingCount -= 1 }
             condition.unlock()
         }
         while true {
             if let failure { throw failure }
+            if cancelled?() == true { throw DownloadPlaybackError.cancelled }
             if offset == item.expected { return 0 }
             guard let region = try DownloadPlaybackRanges.read(for: item, at: offset, maximum: maximum) else {
-                waiting = true
+                if !waiting {
+                    waiting = true
+                    waitingCount += 1
+                }
                 if Date().timeIntervalSince(lastRequest) >= 1 {
                     lastRequest = Date()
-                    requestPriority?(offset)
+                    prioritize(at: offset, probeEnd: probeEnd)
                 }
                 _ = condition.wait(until: Date(timeIntervalSinceNow: 0.25))
                 continue
             }
-            waiting = false
             let file = try FileHandle(forReadingFrom: region.url)
             do {
                 try file.seek(toOffset: UInt64(region.offset))

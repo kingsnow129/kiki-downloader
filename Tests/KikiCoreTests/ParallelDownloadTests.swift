@@ -60,7 +60,7 @@ struct ParallelDownloadTests {
         }
         let item = try #require(manager.items.first)
         #expect(item.sharedStorage == true)
-        let offset: Int64 = 7_340_123
+        let offset: Int64 = 5_242_999
         let stream = PlaybackStream(item: item) { offset in
             DispatchQueue.main.async { manager.prioritizePlayback(item.id, offset: offset) }
         }
@@ -86,6 +86,25 @@ struct ParallelDownloadTests {
         #expect(ranges.contains { $0.start == offset })
         let requests = try String(contentsOf: log, encoding: .utf8)
         #expect(requests.contains("bytes=\(offset)-"))
+        let windowRequests = requests.split(separator: "\n").compactMap { line -> (Int64, Int64)? in
+            guard line.hasPrefix("bytes=") else { return nil }
+            let bounds = line.dropFirst(6).split(separator: "-")
+            guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]) else { return nil }
+            return (start, end)
+        }.filter { $0.0 >= offset && $0.0 < 8 * 1024 * 1024 }
+        #expect(windowRequests.count >= 2)
+        #expect(windowRequests.allSatisfy { $0.1 - $0.0 + 1 <= 1_048_576 })
+        let probe: Int64 = 14_000_123
+        manager.prioritizePlayback(item.id, offset: probe, probeEnd: probe + 65_535)
+        var probeRequested = false
+        for _ in 0..<300 {
+            if try String(contentsOf: log, encoding: .utf8).contains("bytes=\(probe)-\(probe + 65_535)") {
+                probeRequested = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(probeRequested)
         manager.pause(item.id)
         for _ in 0..<500 {
             if manager.items.first?.status == .paused { break }

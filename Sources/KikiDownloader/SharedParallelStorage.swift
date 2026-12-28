@@ -57,6 +57,19 @@ final class SharedParallelStorage {
         counts(ranges: try readRanges(item: item, segments: segments), segments: segments)
     }
 
+    static func checkpointPrefix(item: DownloadItem, segments: [DownloadSegment], length: Int64) throws {
+        guard let validator = item.validator, length >= 0, length <= item.expected,
+              let size = try FileManager.default.attributesOfItem(atPath: item.partialURL.path)[.size] as? NSNumber,
+              size.int64Value == length else {
+            throw SharedStorageError.invalidCheckpoint
+        }
+        let ranges = length > 0 ? [StoredRange(start: 0, end: length)] : []
+        let checkpoint = SharedCheckpoint(version: 2, validator: validator, expected: item.expected,
+                                          segments: segments, sizes: counts(ranges: ranges, segments: segments),
+                                          ranges: ranges)
+        try JSONEncoder().encode(checkpoint).write(to: item.checkpointURL, options: .atomic)
+    }
+
     static func readRanges(item: DownloadItem, segments: [DownloadSegment]) throws -> [StoredRange] {
         try readRanges(item: item, segments: segments, retryIfCreated: true)
     }

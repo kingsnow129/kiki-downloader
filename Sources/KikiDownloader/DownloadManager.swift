@@ -83,6 +83,10 @@ struct DownloadItem: Identifiable, Codable {
 
     var isCloudTask: Bool { cloudShare != nil || cloudDrive != nil }
     var cloud: CloudProvider { cloudShare?.reference.cloud ?? cloudDrive?.provider ?? .quark }
+    var canResumeFailed: Bool {
+        status == .failed && ((cloudShare?.phase == .copied && cloudShare?.copiedFileID != nil)
+            || (isCloudTask && sharedStorage == true && segments != nil && validator != nil))
+    }
 
     var partialURL: URL {
         directory.appendingPathComponent(".kiki-\(id.uuidString).part")
@@ -99,6 +103,12 @@ struct DownloadItem: Identifiable, Codable {
 
 private enum TransferNextAction {
     case single, parallel
+}
+
+private struct CloudPlaybackPromotion {
+    let offset: Int64
+    let probeEnd: Int64?
+    let responseURL: URL
 }
 
 private final class Transfer {
@@ -123,6 +133,8 @@ private final class Transfer {
     var nextAction: TransferNextAction?
     var lastSync: Int64
     var lastUpdate = Date.distantPast
+    var playbackProbeAttempted = false
+    var playbackPromotion: CloudPlaybackPromotion?
 
     init(task: URLSessionDataTask, partialURL: URL, offset: Int64, hadPartial: Bool,
          validator: String?, isProbe: Bool, cloudCookies: CloudCookieJar?, usedAlternateLink: Bool,
@@ -154,7 +166,7 @@ func shareRedirectRequest(_ request: URLRequest, cookies: CloudCookieJar?) -> UR
     return safeRequest
 }
 
-private func requestCookieNames(_ request: URLRequest) -> Set<String> {
+func requestCookieNames(_ request: URLRequest) -> Set<String> {
     let header = request.value(forHTTPHeaderField: "Cookie") ?? ""
     return Set(header.split(separator: ";").compactMap { part -> String? in
         guard let separator = part.firstIndex(of: "=") else { return nil }
@@ -200,6 +212,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var storageAvailable = true
     private var transfers: [UUID: Transfer] = [:]
     private var parallelTransfers: [UUID: (token: UUID, transfer: ParallelTransfer)] = [:]
+    private var cloudPlaybackProbes: [UUID: (token: UUID, probe: CloudPlaybackProbe)] = [:]
     private var sharePreparations: [UUID: Task<Void, Never>] = [:]
     @Published private var shareCleanups: [UUID: Task<Void, Never>] = [:]
     private var shareSessionRefreshes: [String: Task<CloudAccount, Error>] = [:]
@@ -403,6 +416,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func pause(_ id: UUID) {
         guard let index = index(for: id) else { return }
+        cancelPlaybackPriority(id)
         if items[index].status == .waitingRetry {
             retryTimers.removeValue(forKey: id)?.cancel()
             retryCounts[id] = nil
@@ -431,9 +445,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func resume(_ id: UUID) {
         guard !isPreparingToQuit, let index = index(for: id),
-              items[index].status == .paused ||
-                (items[index].status == .failed && items[index].cloudShare?.phase == .copied
-                 && items[index].cloudShare?.copiedFileID != nil) else { return }
+              items[index].status == .paused || items[index].canResumeFailed else { return }
         retryCounts[id] = nil
         if let deadline = items[index].retryNotBefore, deadline > Date() {
             items[index].status = .waitingRetry
@@ -516,6 +528,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func cancel(_ id: UUID) {
         guard let index = index(for: id) else { return }
+        cancelPlaybackPriority(id)
         if items[index].status == .downloading, let transfer = transfers[id] {
             items[index].status = .cancelling
             transfer.task.cancel()
@@ -947,7 +960,7 @@ final class DownloadManager: NSObject, ObservableObject {
         do {
             guard let index = index(for: id), let state = items[index].cloudDrive else { return }
             let item = items[index]
-            let partial = item.validator == nil ? 0 : try partialSize(item.partialURL)
+            let partial = item.validator == nil ? 0 : try progressSize(item)
             try checkDiskSpace(at: index, required: state.fileSize.map { max(0, $0 - min($0, partial)) })
             guard var account = cloudAccountLookup?(state.accountID) else {
                 throw CloudError.requestFailed("创建任务的网盘账号不可用，请重新登录该账号。")
@@ -1044,7 +1057,7 @@ final class DownloadManager: NSObject, ObservableObject {
             guard let initialIndex = index(for: id), let state = items[initialIndex].cloudShare else { return }
             if state.phase == .direct || state.phase == .transfer || state.phase == .copied {
                 let item = items[initialIndex]
-                let partial = item.validator == nil ? 0 : try partialSize(item.partialURL)
+                let partial = item.validator == nil ? 0 : try progressSize(item)
                 try checkDiskSpace(at: initialIndex, required: state.fileSize.map { max(0, $0 - min($0, partial)) })
             }
             guard var account = cloudAccountLookup?(state.accountID) else {
@@ -1286,10 +1299,15 @@ final class DownloadManager: NSObject, ObservableObject {
                                          storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
         if let downloadCookie { try cookies.setDownloadCookie(downloadCookie, for: url) }
         let previous = items[index].url
-        if previous.scheme != url.scheme || previous.host != url.host
+        let changed = previous.scheme != url.scheme || previous.host != url.host
             || previous.port != url.port || previous.path != url.path
             || ([.xunlei, .pikpak, .tianyi, .pan115].contains(items[index].cloud)
-                && items[index].validatorURL.map { $0 != url } == true) {
+                && items[index].validatorURL.map { $0 != url } == true)
+        if items[index].sharedStorage == true, items[index].parallelDisabled != true {
+            guard previous == url else {
+                throw CloudError.requestFailed("下载地址已改变，无法安全恢复网盘分片。未完成文件已保留，请重新下载。")
+            }
+        } else if changed {
             items[index].validator = nil
             items[index].validatorURL = nil
         }
@@ -1304,7 +1322,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard item.cloud == .xunlei, item.validator != nil,
               let url = item.validatorURL, url.scheme?.lowercased() == "https",
               url.host != nil, url.user == nil, url.password == nil,
-              try partialSize(item.partialURL) > 0 else { return false }
+              try progressSize(item) > 0 else { return false }
         let cookies = try CloudCookieJar(account: account,
                                          storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
         start(id, skipProbe: true, cloudCookies: cookies, requestURL: url, usedCachedLink: true)
@@ -1341,7 +1359,9 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             let item = items[index]
             if let segments = item.segments, item.parallelDisabled != true {
-                try startParallel(item, segments: segments)
+                try startParallel(item, segments: segments, cloudCookies: cloudCookies,
+                                  requestURL: requestURL, usedCachedLink: usedCachedLink,
+                                  usedAlternateLink: usedAlternateLink)
                 return
             }
             let size = try partialSize(item.partialURL)
@@ -1479,12 +1499,67 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    func prioritizePlayback(_ id: UUID, offset: Int64) {
+    func prioritizePlayback(_ id: UUID, offset: Int64, probeEnd: Int64? = nil) {
         guard let index = index(for: id), items[index].status == .downloading else { return }
-        parallelTransfers[id]?.transfer.prioritize(offset: offset)
+        if let parallel = parallelTransfers[id] {
+            if let probeEnd { parallel.transfer.prioritizeProbe(offset: offset, end: probeEnd) }
+            else { parallel.transfer.prioritize(offset: offset) }
+            return
+        }
+        guard items[index].isCloudTask, let transfer = transfers[id], !transfer.playbackProbeAttempted else { return }
+        if let deadline = items[index].retryNotBefore, deadline > Date() {
+            transfer.playbackProbeAttempted = true
+            items[index].notice = "无法优先下载播放位置：\(cooldownNotice(deadline))"
+            return
+        }
+        guard let cookies = transfer.cloudCookies,
+              let validator = items[index].validator, transfer.expected >= 4_194_304,
+              let response = transfer.task.response as? HTTPURLResponse,
+              let responseURL = response.url, responseURL.scheme?.lowercased() == "https",
+              response.value(forHTTPHeaderField: validator.hasPrefix("\"") ? "ETag" : "Last-Modified") == validator
+        else {
+            transfer.playbackProbeAttempted = true
+            items[index].notice = "无法优先下载播放位置：文件较小或网盘未提供可验证的文件标识，继续顺序下载。"
+            return
+        }
+        transfer.playbackProbeAttempted = true
+        let token = UUID()
+        let expected = transfer.expected
+        let probe = CloudPlaybackProbe(url: responseURL, cookies: cookies, validator: validator, expected: expected,
+                                       configuration: shareSessionConfiguration()) { [weak self, weak transfer] result in
+            guard let self, self.cloudPlaybackProbes[id]?.token == token else { return }
+            self.cloudPlaybackProbes[id] = nil
+            guard let transfer, self.transfers[id] === transfer,
+                  let index = self.index(for: id), self.items[index].status == .downloading else { return }
+            switch result {
+            case .success:
+                guard transfer.task.response?.url == responseURL,
+                      self.items[index].validator == validator,
+                      transfer.expected == expected else { return }
+                transfer.playbackPromotion = CloudPlaybackPromotion(offset: offset, probeEnd: probeEnd,
+                                                                    responseURL: responseURL)
+                transfer.task.cancel()
+            case .failure(let error):
+                self.items[index].notice = "无法优先下载播放位置：\(error.localizedDescription)"
+                if let limited = error as? RateLimitError, let deadline = self.recordRateLimit(id, error: limited) {
+                    self.items[index].retryNotice = self.cooldownNotice(deadline)
+                    _ = self.saveOrReport()
+                }
+            }
+        }
+        cloudPlaybackProbes[id] = (token, probe)
+        probe.start()
     }
 
-    private func startParallel(_ item: DownloadItem, segments: [DownloadSegment]) throws {
+    func cancelPlaybackPriority(_ id: UUID) {
+        cloudPlaybackProbes.removeValue(forKey: id)?.probe.cancel()
+        transfers[id]?.playbackProbeAttempted = false
+        parallelTransfers[id]?.transfer.clearPlaybackPriority()
+    }
+
+    private func startParallel(_ item: DownloadItem, segments: [DownloadSegment],
+                               cloudCookies: CloudCookieJar? = nil, requestURL: URL? = nil,
+                               usedCachedLink: Bool = false, usedAlternateLink: Bool = false) throws {
         guard let validator = item.validator, !validator.isEmpty else {
             throw DownloadFailure.invalidPartial
         }
@@ -1495,8 +1570,11 @@ final class DownloadManager: NSObject, ObservableObject {
         try checkDiskSpace(at: index, required: overflow ? Int64.max : required)
         let id = item.id
         let token = UUID()
+        if item.isCloudTask, cloudCookies == nil { throw CloudError.requestFailed("网盘下载会话不可用，请重试任务。") }
         let transfer = ParallelTransfer(item: item, segments: segments, validator: validator,
-                                        configuration: downloadSessionConfiguration(),
+                                        configuration: item.isCloudTask ? shareSessionConfiguration() : downloadSessionConfiguration(),
+                                        cloudCookies: cloudCookies, requestURL: requestURL, usedCachedLink: usedCachedLink,
+                                        usedAlternateLink: usedAlternateLink,
                                         progress: { [weak self] received in
             guard let self, self.parallelTransfers[id]?.token == token,
                   let index = self.index(for: id) else { return }
@@ -1512,6 +1590,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard segments.count == 4, expected >= 4_194_304 else {
             throw DownloadFailure.invalidPartial
         }
+
         var next: Int64 = 0
         for segment in segments {
             guard segment.start == next, segment.end >= segment.start, segment.end < expected else {
@@ -1520,6 +1599,50 @@ final class DownloadManager: NSObject, ObservableObject {
             next = segment.end + 1
         }
         guard next == expected else { throw DownloadFailure.invalidPartial }
+    }
+
+    private func makeSegments(expected: Int64) throws -> [DownloadSegment] {
+        guard expected >= 4_194_304 else { throw DownloadFailure.invalidPartial }
+        let size = expected / 4
+        let remainder = expected % 4
+        var start: Int64 = 0
+        return (0..<4).map { index in
+            let length = size + (Int64(index) < remainder ? 1 : 0)
+            defer { start += length }
+            return DownloadSegment(start: start, end: start + length - 1)
+        }
+    }
+
+    private func promoteCloudPlayback(_ id: UUID, transfer: Transfer, promotion: CloudPlaybackPromotion) {
+        guard let index = index(for: id) else { return }
+        do {
+            var item = items[index]
+            guard item.isCloudTask, item.segments == nil, item.sharedStorage != true,
+                  let cookies = transfer.cloudCookies, item.validator != nil,
+                  transfer.expected == item.expected, item.received == transfer.received,
+                  item.received <= item.expected else { throw DownloadFailure.invalidPartial }
+            let segments = try makeSegments(expected: item.expected)
+            try SharedParallelStorage.checkpointPrefix(item: item, segments: segments, length: item.received)
+            item.segments = segments
+            item.sharedStorage = true
+            item.parallelDisabled = false
+            item.validatorURL = promotion.responseURL
+            item.notice = "已启用播放位置优先的网盘分片下载。"
+            items[index] = item
+            guard saveOrReport() else { throw DownloadFailure.storageUnavailable }
+            try startParallel(item, segments: segments, cloudCookies: cookies,
+                              requestURL: transfer.task.originalRequest?.url,
+                              usedCachedLink: transfer.usedCachedLink, usedAlternateLink: transfer.usedAlternateLink)
+            if let probeEnd = promotion.probeEnd {
+                parallelTransfers[id]?.transfer.prioritizeProbe(offset: promotion.offset, end: probeEnd)
+            } else {
+                parallelTransfers[id]?.transfer.prioritize(offset: promotion.offset)
+            }
+        } catch {
+            items[index].status = .failed
+            items[index].error = "无法启用网盘播放优先下载，未完成文件已保留：\(error.localizedDescription)"
+            _ = saveOrReport()
+        }
     }
 
     private func finishParallel(_ id: UUID, token: UUID, result: ParallelResult) {
@@ -1545,6 +1668,14 @@ final class DownloadManager: NSObject, ObservableObject {
                 if items[index].sharedStorage == true {
                     parallelTransfers[id] = nil
                     items[index].received = items[index].expected
+                    if let size = items[index].cloudShare?.fileSize ?? items[index].cloudDrive?.fileSize,
+                       size != items[index].expected {
+                        items[index].status = .failed
+                        items[index].error = "下载文件大小与网盘记录不一致，未保存文件。"
+                        _ = saveOrReport()
+                        finishTerminationIfReady()
+                        return
+                    }
                     finishDownload(id)
                     if isPreparingToQuit, items[index].status != .completed {
                         terminationError = items[index].error
@@ -1556,11 +1687,17 @@ final class DownloadManager: NSObject, ObservableObject {
                 return
             case .fallback(let message):
                 parallelTransfers[id] = nil
+                if items[index].isCloudTask {
+                    items[index].status = .failed
+                    items[index].error = "\(message)网盘未完成文件已保留，请重新下载。"
+                    _ = saveOrReport()
+                    break
+                }
                 items[index].parallelDisabled = true
                 items[index].validator = nil
                 items[index].received = 0
                 items[index].expected = 0
-                items[index].notice = message
+                items[index].notice = "\(message)已切换单连接重新下载。"
                 if saveOrReport() {
                     start(id, skipProbe: true)
                 } else {
@@ -1579,6 +1716,30 @@ final class DownloadManager: NSObject, ObservableObject {
                     items[index].error = "连接失败：\(message)" + retryExhaustionSuffix(for: id)
                     _ = saveOrReport()
                 }
+            case .cloudCachedLinkExpired:
+                parallelTransfers[id] = nil
+                if items[index].cloudDrive != nil { startDrivePreparation(id, forceRefresh: true) }
+                else { startSharePreparation(id, forceRefresh: true) }
+            case .cloudRejected(let message, let refreshURL, let usedAlternate):
+                parallelTransfers[id] = nil
+                if items[index].cloudShare?.phase == .direct {
+                    items[index].status = .failed
+                    items[index].error = "\(message)网盘未完成文件已保留。"
+                    _ = saveOrReport()
+                } else if items[index].cloudShare?.phase == .copied, !usedAlternate {
+                    startSharePreparation(id, alternateLink: true, previousFailure: message, refreshURL: refreshURL)
+                } else if items[index].cloudDrive != nil, !usedAlternate {
+                    startDrivePreparation(id, alternateLink: true, previousFailure: message, refreshURL: refreshURL)
+                } else {
+                    items[index].status = .failed
+                    items[index].error = "\(message)网盘未完成文件已保留。"
+                    _ = saveOrReport()
+                }
+            case .cloudRemoteFailure(let message):
+                parallelTransfers[id] = nil
+                items[index].status = .failed
+                items[index].error = "\(message)网盘未完成文件已保留。"
+                _ = saveOrReport()
             case .rateLimited(let error):
                 parallelTransfers[id] = nil
                 if !scheduleRateLimitRetry(id, error: error) {
@@ -1776,15 +1937,7 @@ extension DownloadManager: URLSessionDataDelegate {
                        (encoding == nil || encoding == "identity"),
                        let validator = DownloadResponsePlan.strongValidator(response) {
                         try self.checkDiskSpace(at: index, required: range.total)
-                        let size = range.total / 4
-                        let remainder = range.total % 4
-                        var next: Int64 = 0
-                        var segments: [DownloadSegment] = []
-                        for segment in 0..<4 {
-                            let length = size + (Int64(segment) < remainder ? 1 : 0)
-                            segments.append(DownloadSegment(start: next, end: next + length - 1))
-                            next += length
-                        }
+                        let segments = try self.makeSegments(expected: range.total)
                         self.items[index].segments = segments
                         self.items[index].sharedStorage = true
                         self.items[index].validator = validator
@@ -1907,6 +2060,7 @@ extension DownloadManager: URLSessionDataDelegate {
         let failure = transfer.failure ?? (transfer.alreadyComplete || transfer.nextAction != nil ? nil : error)
         DispatchQueue.main.async {
             guard let index = self.index(for: id), self.transfers[id] === transfer else { return }
+            self.cloudPlaybackProbes.removeValue(forKey: id)?.probe.cancel()
             self.transfers[id] = nil
             self.items[index].received = received
             if self.items[index].status == .cancelling {
@@ -1924,6 +2078,8 @@ extension DownloadManager: URLSessionDataDelegate {
                     self.items[index].status = .paused
                 }
                 _ = self.saveOrReport()
+            } else if let promotion = transfer.playbackPromotion, transfer.failure == nil {
+                self.promoteCloudPlayback(id, transfer: transfer, promotion: promotion)
             } else if let nextAction = transfer.nextAction, transfer.failure == nil {
                 self.start(id, skipProbe: nextAction == .single)
             } else if let spaceError = failure as? InsufficientDiskSpace {

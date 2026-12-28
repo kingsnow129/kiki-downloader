@@ -5,56 +5,6 @@ import Foundation
 import Security
 import SwiftUI
 
-typealias VLCOpen =
-    @convention(c) (
-        UnsafeMutableRawPointer?, UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
-        UnsafeMutablePointer<UInt64>?
-    ) -> Int32
-typealias VLCRead = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt8>?, Int) -> Int
-typealias VLCSeek = @convention(c) (UnsafeMutableRawPointer?, UInt64) -> Int32
-typealias VLCClose = @convention(c) (UnsafeMutableRawPointer?) -> Void
-
-private final class VLCCursor {
-    let stream: PlaybackStream
-    var offset: Int64 = 0
-    init(stream: PlaybackStream) { self.stream = stream }
-}
-
-private let vlcOpen: VLCOpen = { opaque, data, size in
-    guard let opaque, let data, let size else { return -1 }
-    let stream = Unmanaged<PlaybackStream>.fromOpaque(opaque).takeUnretainedValue()
-    guard stream.size > 0 else { return -1 }
-    data.pointee = Unmanaged.passRetained(VLCCursor(stream: stream)).toOpaque()
-    size.pointee = UInt64(stream.size)
-    return 0
-}
-
-private let vlcRead: VLCRead = { opaque, buffer, length in
-    guard let opaque, let buffer, length > 0 else { return -1 }
-    let cursor = Unmanaged<VLCCursor>.fromOpaque(opaque).takeUnretainedValue()
-    do {
-        let count = try cursor.stream.read(at: cursor.offset, into: buffer, maximum: length)
-        cursor.offset += Int64(count)
-        return count
-    } catch {
-        cursor.stream.fail(error)
-        return -1
-    }
-}
-
-private let vlcSeek: VLCSeek = { opaque, offset in
-    guard let opaque, let target = Int64(exactly: offset) else { return -1 }
-    let cursor = Unmanaged<VLCCursor>.fromOpaque(opaque).takeUnretainedValue()
-    guard target <= cursor.stream.size else { return -1 }
-    cursor.offset = target
-    return 0
-}
-
-private let vlcClose: VLCClose = { opaque in
-    guard let opaque else { return }
-    Unmanaged<VLCCursor>.fromOpaque(opaque).release()
-}
-
 enum VLCPlaybackError: LocalizedError {
     case notInstalled, untrusted
     case load(String)
@@ -79,11 +29,7 @@ final class VLCLibrary {
     typealias New = @convention(c) (Int32, UnsafePointer<UnsafePointer<CChar>?>?) -> OpaquePointer?
     typealias Release = @convention(c) (OpaquePointer?) -> Void
     typealias Version = @convention(c) () -> UnsafePointer<CChar>?
-    typealias NewMedia =
-        @convention(c) (
-            OpaquePointer?, VLCOpen?, VLCRead?, VLCSeek?, VLCClose?,
-            UnsafeMutableRawPointer?
-        ) -> OpaquePointer?
+    typealias NewMedia = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?) -> OpaquePointer?
     typealias NewPlayer = @convention(c) (OpaquePointer?) -> OpaquePointer?
     typealias SetView = @convention(c) (OpaquePointer?, UnsafeMutableRawPointer?) -> Void
     typealias Play = @convention(c) (OpaquePointer?) -> Int32
@@ -160,7 +106,7 @@ final class VLCLibrary {
             }
             new = try symbol("libvlc_new", New.self)
             release = try symbol("libvlc_release", Release.self)
-            newMedia = try symbol("libvlc_media_new_callbacks", NewMedia.self)
+            newMedia = try symbol("libvlc_media_new_location", NewMedia.self)
             releaseMedia = try symbol("libvlc_media_release", Release.self)
             newPlayer = try symbol("libvlc_media_player_new_from_media", NewPlayer.self)
             releasePlayer = try symbol("libvlc_media_player_release", Release.self)
@@ -201,8 +147,8 @@ final class VLCLibrary {
         return instance
     }
 
-    func media(instance: OpaquePointer, opaque: UnsafeMutableRawPointer) throws -> OpaquePointer {
-        guard let media = newMedia(instance, vlcOpen, vlcRead, vlcSeek, vlcClose, opaque) else {
+    func media(instance: OpaquePointer, url: URL) throws -> OpaquePointer {
+        guard let media = url.absoluteString.withCString({ newMedia(instance, $0) }) else {
             throw VLCPlaybackError.media
         }
         return media
@@ -241,18 +187,16 @@ final class VLCCleanup: @unchecked Sendable {
     let player: OpaquePointer?
     let media: OpaquePointer?
     let instance: OpaquePointer?
-    let opaque: UnsafeMutableRawPointer?
     let view: NSView?
 
     init(
         library: VLCLibrary, player: OpaquePointer?, media: OpaquePointer?, instance: OpaquePointer?,
-        opaque: UnsafeMutableRawPointer?, view: NSView?
+        view: NSView?
     ) {
         self.library = library
         self.player = player
         self.media = media
         self.instance = instance
-        self.opaque = opaque
         self.view = view
     }
 
@@ -263,7 +207,6 @@ final class VLCCleanup: @unchecked Sendable {
         }
         if let media { library.releaseMedia(media) }
         if let instance { library.release(instance) }
-        if let opaque { Unmanaged<PlaybackStream>.fromOpaque(opaque).release() }
         let view = self.view
         DispatchQueue.main.async { withExtendedLifetime(view) {} }
     }
@@ -284,7 +227,7 @@ private final class VLCPlaybackController: ObservableObject {
     private var instance: OpaquePointer?
     private var media: OpaquePointer?
     private var player: OpaquePointer?
-    private var opaque: UnsafeMutableRawPointer?
+    private var server: LocalPlaybackHTTP?
     private var stream: PlaybackStream?
     private var videoView: NSView?
     private var subscription: AnyCancellable?
@@ -304,9 +247,17 @@ private final class VLCPlaybackController: ObservableObject {
             guard let item = manager.items.first(where: { $0.id == id }), DownloadPlaybackRanges.canPlay(item) else {
                 throw DownloadPlaybackError.unavailable
             }
-            let stream = PlaybackStream(item: item) { [weak manager, id] offset in
-                DispatchQueue.main.async { manager?.prioritizePlayback(id, offset: offset) }
-            }
+            let stream = PlaybackStream(item: item, requestPriority: { [weak self, weak manager, id] offset in
+                DispatchQueue.main.async {
+                    guard let self, !self.closed else { return }
+                    manager?.prioritizePlayback(id, offset: offset)
+                }
+            }, requestProbe: { [weak self, weak manager, id] offset, end in
+                DispatchQueue.main.async {
+                    guard let self, !self.closed else { return }
+                    manager?.prioritizePlayback(id, offset: offset, probeEnd: end)
+                }
+            })
             self.stream = stream
             videoView = view
             subscription = manager.$items.sink { [weak stream, id] items in
@@ -336,16 +287,33 @@ private final class VLCPlaybackController: ObservableObject {
             let prepared = try result.get()
             library = prepared.library
             instance = prepared.instance
-            guard let stream, let view = videoView else { throw DownloadPlaybackError.unavailable }
+            guard let stream, videoView != nil else { throw DownloadPlaybackError.unavailable }
             try stream.check()
-            let opaque = Unmanaged.passRetained(stream).toOpaque()
-            self.opaque = opaque
-            let media = try prepared.library.media(instance: prepared.instance, opaque: opaque)
+            let server = try LocalPlaybackHTTP(stream: stream)
+            self.server = server
+            server.start { [weak self] result in
+                DispatchQueue.main.async { self?.startPlayer(result) }
+            }
+        } catch {
+            self.error = error.localizedDescription
+            stop()
+        }
+    }
+
+    private func startPlayer(_ result: Result<URL, Error>) {
+        guard !closed else { return }
+        do {
+            let url = try result.get()
+            guard let library, let instance, let stream, let view = videoView else {
+                throw DownloadPlaybackError.unavailable
+            }
+            try stream.check()
+            let media = try library.media(instance: instance, url: url)
             self.media = media
-            guard let player = prepared.library.newPlayer(media) else { throw VLCPlaybackError.player }
+            guard let player = library.newPlayer(media) else { throw VLCPlaybackError.player }
             self.player = player
-            prepared.library.setView(player, Unmanaged.passUnretained(view).toOpaque())
-            guard prepared.library.play(player) == 0 else { throw VLCPlaybackError.start }
+            library.setView(player, Unmanaged.passUnretained(view).toOpaque())
+            guard library.play(player) == 0 else { throw VLCPlaybackError.start }
             timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             }
@@ -393,10 +361,13 @@ private final class VLCPlaybackController: ObservableObject {
 
     func stop() {
         closed = true
+        manager.cancelPlaybackPriority(id)
         timer?.invalidate()
         timer = nil
         subscription = nil
         stream?.stop()
+        server?.stop()
+        server = nil
         guard let library else {
             stream = nil
             videoView = nil
@@ -405,18 +376,16 @@ private final class VLCPlaybackController: ObservableObject {
         let player = self.player
         let media = self.media
         let instance = self.instance
-        let opaque = self.opaque
         let view = videoView
         self.player = nil
         self.media = nil
         self.instance = nil
-        self.opaque = nil
         self.library = nil
         self.stream = nil
         videoView = nil
         let cleanup = VLCCleanup(
             library: library, player: player, media: media, instance: instance,
-            opaque: opaque, view: view)
+            view: view)
         DispatchQueue.global(qos: .userInitiated).async { cleanup.run() }
     }
 }
@@ -486,6 +455,10 @@ struct DownloadPlaybackView: View {
                 Text("正在缓冲；尚未下载的位置需要等待。").foregroundStyle(.secondary)
             } else {
                 Text("仅播放已下载的数据；拖动到未下载位置时需要等待。").foregroundStyle(.secondary)
+            }
+            if let notice = manager.items.first(where: { $0.id == id })?.notice,
+               notice.hasPrefix("无法优先下载播放位置") {
+                Text(notice).foregroundStyle(.secondary)
             }
         }
         .padding()
