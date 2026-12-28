@@ -1,0 +1,44 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Kiki-downloader}",
+            "name": "Debug KikiDownloader",
+            "target": "KikiDownloader",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug KikiDownloader"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Kiki-downloader}",
+            "name": "Release KikiDownloader",
+            "target": "KikiDownloader",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release KikiDownloader"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Kiki-downloader}",
+            "name": "Debug KikiBrowserHost",
+            "target": "KikiBrowserHost",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug KikiBrowserHost"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Kiki-downloader}",
+            "name": "Release KikiBrowserHost",
+            "target": "KikiBrowserHost",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release KikiBrowserHost"
+        }
+    ]
+}

@@ -1,0 +1,249 @@
+import Foundation
+import Testing
+@testable import KikiDownloader
+
+struct ParallelDownloadTests {
+    @Test @MainActor
+    func parallelResumeAndFallback() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let log = root.appendingPathComponent("requests.log")
+        let server = Process()
+        let output = Pipe()
+        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        server.arguments = ["-u", "-c", """
+        import sys, time, threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        original = bytes(range(256)) * 32768
+        changed = bytes(reversed(range(256))) * 32768
+        active = {}
+        lock = threading.Lock()
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested = self.headers.get('Range', '')
+                probe = requested == 'bytes=0-0'
+                content = changed if self.path == '/changed' and not probe else original
+                etag = '"v2"' if content is changed else '"v1"'
+                partial = bool(requested) and self.path != '/single' and not (
+                    self.path == '/fallback' and not probe)
+                start, end = 0, len(content) - 1
+                if partial:
+                    first, last = requested[6:].split('-')
+                    start = int(first)
+                    end = int(last) if last else end
+                self.send_response(206 if partial else 200)
+                if self.path != '/no-validator':
+                    self.send_header('ETag', etag)
+                self.send_header('Content-Length', str(end - start + 1))
+                if partial:
+                    reported = start + 1 if self.path == '/bad-range' and not probe else start
+                    self.send_header('Content-Range', f'bytes {reported}-{end}/{len(content)}')
+                self.end_headers()
+                with lock:
+                    active[self.path] = active.get(self.path, 0) + 1
+                    with open(sys.argv[1], 'a') as log:
+                        log.write(f'{self.path} {requested or "none"} {active[self.path]}\\n')
+                try:
+                    for i in range(start, end + 1, 16384):
+                        self.wfile.write(content[i:min(i+16384, end+1)])
+                        self.wfile.flush()
+                        if not (probe and partial):
+                            time.sleep(0.004)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    with lock:
+                        active[self.path] -= 1
+            def log_message(self, format, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        print(server.server_port, flush=True)
+        server.serve_forever()
+        """, log.path]
+        server.standardOutput = output
+        try server.run()
+        defer { server.terminate(); server.waitUntilExit() }
+        var line = Data()
+        while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty, byte != Data([10]) {
+            line.append(byte)
+        }
+        let port = try #require(Int(String(decoding: line, as: UTF8.self)))
+        let original = Data((0..<32768).flatMap { _ in (0...255).map(UInt8.init) })
+        let changed = Data((0..<32768).flatMap { _ in (0...255).reversed().map(UInt8.init) })
+        var times: [String: TimeInterval] = [:]
+
+        for endpoint in ["full", "single", "resume", "legacy", "fallback", "changed", "bad-range", "no-validator", "cancel"] {
+            let directory = root.appendingPathComponent(endpoint)
+            let state = directory.appendingPathComponent("state")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if endpoint == "legacy" {
+                try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+                var legacy = DownloadItem(id: UUID(), url: URL(string: "http://127.0.0.1:\(port)/legacy")!,
+                                          directory: directory, name: "legacy")
+                legacy.status = .paused
+                legacy.validator = "\"v1\""
+                legacy.expected = Int64(original.count)
+                legacy.segments = (0..<4).map {
+                    DownloadSegment(start: Int64($0) * 2_097_152, end: Int64($0 + 1) * 2_097_152 - 1)
+                }
+                for index in 0..<4 {
+                    let start = index * 2_097_152
+                    try original.subdata(in: start..<(start + 32_768)).write(to: legacy.segmentURL(index))
+                }
+                try JSONEncoder().encode([legacy]).write(to: state.appendingPathComponent("tasks.json"))
+            }
+            let first = DownloadManager(stateDirectory: state)
+            first.directory = directory
+            let started = Date()
+            if endpoint == "legacy" {
+                #expect(first.items[0].received == 4 * 32_768)
+                #expect(first.items[0].sharedStorage == nil)
+                first.availableDiskSpace = { _ in Int64(original.count) }
+                first.resume(first.items[0].id)
+                #expect(first.items[0].status == .paused)
+                #expect(first.items[0].error?.contains("磁盘空间不足") == true)
+                first.availableDiskSpace = { _ in Int64(original.count * 2 - 4 * 32_768) }
+                first.resume(first.items[0].id)
+            } else {
+                if endpoint == "full" { first.availableDiskSpace = { _ in Int64(original.count - 1) } }
+                #expect(first.add("http://127.0.0.1:\(port)/\(endpoint)"))
+                if endpoint == "full" {
+                    for _ in 0..<500 {
+                        if first.items[0].status == .paused { break }
+                        try await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                    #expect(first.items[0].status == .paused)
+                    #expect(first.items[0].error?.contains("磁盘空间不足") == true)
+                    #expect(first.items[0].segments == nil)
+                    first.availableDiskSpace = { _ in Int64(original.count) }
+                    first.resume(first.items[0].id)
+                }
+            }
+            var manager = first
+            if endpoint == "resume" || endpoint == "cancel" {
+                for _ in 0..<500 {
+                    if first.items[0].segments != nil && first.items[0].received > 0 { break }
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                #expect(first.items[0].segments?.count == 4)
+                #expect(first.items[0].received > 0)
+                #expect(first.items[0].sharedStorage == true)
+                if endpoint == "cancel" {
+                    first.cancel(first.items[0].id)
+                    for _ in 0..<500 {
+                        if first.items[0].status == .cancelled || first.items[0].status == .failed { break }
+                        try await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                    #expect(first.items[0].status == .cancelled, "\(first.items[0].error ?? "")")
+                    let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+                    #expect(!names.contains { $0.hasPrefix(".kiki-") })
+                    continue
+                }
+                var paused = false
+                first.pauseForTermination { error in
+                    #expect(error == nil)
+                    paused = true
+                }
+                for _ in 0..<500 {
+                    if paused { break }
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                #expect(paused)
+                #expect(first.items[0].status == .paused)
+                let saved = first.items[0].received
+                #expect(FileManager.default.fileExists(atPath: first.items[0].checkpointURL.path))
+                #expect(!FileManager.default.fileExists(atPath: first.items[0].segmentURL(0).path))
+                manager = DownloadManager(stateDirectory: state)
+                #expect(manager.items[0].status == .paused)
+                #expect(manager.items[0].received == saved)
+                manager.resume(manager.items[0].id)
+            }
+            for _ in 0..<1_000 {
+                if manager.items[0].status == .completed || manager.items[0].status == .failed { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            times[endpoint] = Date().timeIntervalSince(started)
+            #expect(manager.items[0].status == .completed, "\(manager.items[0].error ?? "")")
+            let destination = try #require(manager.items[0].destination)
+            #expect(try Data(contentsOf: destination) == (endpoint == "changed" ? changed : original))
+            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            #expect(!names.contains { $0.hasPrefix(".kiki-") })
+            if endpoint == "full" { #expect(manager.items[0].notice?.contains("4 路") == true) }
+            if endpoint == "fallback" || endpoint == "changed" || endpoint == "bad-range" {
+                #expect(manager.items[0].notice?.contains("单连接") == true)
+            }
+        }
+        let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        let full = lines.filter { $0.hasPrefix("/full ") }
+        let peak = full.compactMap { Int($0.split(separator: " ").last ?? "") }.max()
+        #expect(peak == 4)
+        #expect(full.filter { $0.contains("bytes=") && !$0.contains("bytes=0-0 ") }.count == 4)
+        let parallelTime = try #require(times["full"])
+        let singleTime = try #require(times["single"])
+        #expect(parallelTime < singleTime * 0.8, "parallel=\(parallelTime)s single=\(singleTime)s")
+    }
+
+    @Test
+    func sharedCheckpointRestoresOnlyCommittedRanges() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var item = DownloadItem(id: UUID(), url: URL(string: "https://example.com/file")!,
+                                directory: directory, name: "file")
+        let segments = [DownloadSegment(start: 0, end: 3), DownloadSegment(start: 4, end: 7)]
+        item.expected = 8
+        item.validator = "\"v1\""
+        item.segments = segments
+        item.sharedStorage = true
+        let first = try SharedParallelStorage(item: item, segments: segments)
+        try first.append(Data([1, 2]), at: 0)
+        try first.append(Data([5, 6]), at: 1)
+        try first.flush()
+        try first.append(Data([3, 4]), at: 0)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        #expect(throws: (any Error).self) { try first.flush() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try first.close(flushPending: false)
+        let extra = try FileHandle(forWritingTo: item.partialURL)
+        try extra.seek(toOffset: 2)
+        try extra.write(contentsOf: Data([99, 99]))
+        try extra.close()
+
+        #expect(try SharedParallelStorage.readSizes(item: item, segments: segments) == [2, 2])
+        let resumed = try SharedParallelStorage(item: item, segments: segments)
+        try resumed.append(Data([3, 4]), at: 0)
+        try resumed.append(Data([7, 8]), at: 1)
+        try resumed.close(flushPending: true)
+        #expect(try Data(contentsOf: item.partialURL) == Data([1, 2, 3, 4, 5, 6, 7, 8]))
+        #expect(try SharedParallelStorage.readSizes(item: item, segments: segments) == [4, 4])
+        try FileManager.default.removeItem(at: item.partialURL)
+        #expect(throws: (any Error).self) {
+            try SharedParallelStorage.readSizes(item: item, segments: segments)
+        }
+    }
+
+    @Test @MainActor
+    func legacySegmentsRestoreWithoutConversion() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var item = DownloadItem(id: UUID(), url: URL(string: "https://example.com/file")!,
+                                directory: directory, name: "file")
+        item.status = .paused
+        item.validator = "\"v1\""
+        item.expected = 4_194_304
+        item.segments = (0..<4).map {
+            DownloadSegment(start: Int64($0) * 1_048_576, end: Int64($0 + 1) * 1_048_576 - 1)
+        }
+        try Data([1, 2, 3]).write(to: item.segmentURL(0))
+        try Data([4, 5]).write(to: item.segmentURL(2))
+        try JSONEncoder().encode([item]).write(to: directory.appendingPathComponent("tasks.json"))
+        let manager = DownloadManager(stateDirectory: directory)
+        #expect(manager.items[0].status == .paused)
+        #expect(manager.items[0].received == 5)
+        #expect(manager.items[0].sharedStorage == nil)
+        #expect(!FileManager.default.fileExists(atPath: item.checkpointURL.path))
+    }
+}

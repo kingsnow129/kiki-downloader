@@ -1,0 +1,271 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+func confirmTaskRemoval(_ ids: Set<UUID>, manager: DownloadManager) {
+    manager.removeStoppedTasks(ids) { prompt in
+        let copies = prompt.copies
+        let uncertain = prompt.uncertain
+        let hasCopies = copies > 0 || uncertain > 0
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "移除 \(prompt.count) 条任务记录？"
+        var details: [String] = []
+        if prompt.failed > 0 {
+            details.append("移除时会删除 \(prompt.failed) 条失败任务的本地未完成文件和下载进度，不影响已下载完成的文件。")
+        }
+        if hasCopies { details.append("「保留副本」不会删除任何网盘文件。") }
+        if copies > 0 {
+            details.append("「删除副本」会用任务绑定的账号删除 \(copies) 个转存副本。删除失败的记录会保留。")
+        }
+        if uncertain > 0 {
+            details.append("有 \(uncertain) 条任务无法确认副本，请先检查网盘临时目录。"
+                           + (copies > 0 ? "选择「删除副本」时将跳过并保留这些记录。" : ""))
+        }
+        if prompt.inspect { details.append("上次清理结果不确定，请先检查网盘回收站和临时目录。") }
+        alert.informativeText = details.joined(separator: "\n\n")
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: hasCopies ? "保留副本" : "删除并移除").hasDestructiveAction = true
+        if copies > 0 { alert.addButton(withTitle: "删除副本").hasDestructiveAction = true }
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: return .keep
+        case .alertThirdButtonReturn: return .delete
+        default: return .cancel
+        }
+    }
+}
+
+enum DownloadTaskFilter: String, CaseIterable {
+    case all = "全部", active = "进行中", failed = "失败 / 已取消", completed = "已完成"
+
+    func matches(_ status: DownloadStatus) -> Bool {
+        switch status {
+        case .completed: return self == .all || self == .completed
+        case .failed, .cancelled: return self == .all || self == .failed
+        case .downloading, .waitingRetry, .pausing, .paused, .cancelling, .finishing:
+            return self == .all || self == .active
+        }
+    }
+}
+
+struct DownloadSpeedSamples {
+    private var previous: [UUID: Int64] = [:]
+    private var lastTime: TimeInterval?
+    private(set) var rates: [UUID: Int64] = [:]
+
+    mutating func sample(_ items: [DownloadItem], at time: TimeInterval) {
+        let elapsed = time - (lastTime ?? time)
+        var current: [UUID: Int64] = [:]
+        rates.removeAll(keepingCapacity: true)
+        for item in items where item.status == .downloading {
+            current[item.id] = item.received
+            if let old = previous[item.id], old >= 0, item.received >= old, elapsed > 0 {
+                rates[item.id] = Int64(exactly: (Double(item.received - old) / elapsed).rounded(.down))
+            }
+        }
+        previous = current
+        lastTime = time
+    }
+}
+
+private struct TaskFolder: Hashable {
+    let provider: String
+    let source: String
+    let directory: URL
+
+    init(_ item: DownloadItem) {
+        provider = item.isCloudTask ? item.cloud.title : "直链下载"
+        source = item.cloudShare != nil ? "分享下载" : item.cloudDrive != nil ? "我的网盘" : "直链"
+        directory = item.directory
+    }
+}
+
+@MainActor
+private final class DownloadTasksState: ObservableObject {
+    @Published var filter = DownloadTaskFilter.all
+    @Published var selection: Set<UUID> = []
+    @Published var collapsedProviders: Set<String> = []
+    @Published var collapsedFolders: Set<TaskFolder> = []
+    @Published var speeds = DownloadSpeedSamples()
+    @Published var openError: String?
+}
+
+struct DownloadTasksView: View {
+    @ObservedObject var manager: DownloadManager
+    @StateObject private var state = DownloadTasksState()
+
+    var body: some View {
+        let visible = manager.items.filter { state.filter.matches($0.status) }
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                PageHeading(title: "任务", subtitle: "右键管理任务，按住 ⌘ 或 Shift 可多选。")
+                HStack {
+                    ForEach(DownloadTaskFilter.allCases, id: \.self) { tab in
+                        Button {
+                            state.filter = tab
+                            state.selection.removeAll()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(tab.rawValue)
+                                Text("\(manager.items.filter { tab.matches($0.status) }.count)")
+                                    .font(.caption.monospacedDigit())
+                            }
+                            .padding(.horizontal, 6).padding(.vertical, 7)
+                            .foregroundStyle(state.filter == tab ? Color.accentColor : Color.secondary)
+                            .overlay(alignment: .bottom) {
+                                if state.filter == tab { Capsule().fill(Color.accentColor).frame(height: 2) }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                toolbar
+            }
+            .padding(.horizontal, 20).padding(.vertical, 16)
+            Divider()
+            if visible.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "tray.and.arrow.down").font(.system(size: 34, weight: .light))
+                        .foregroundStyle(.secondary)
+                    Text(manager.items.isEmpty ? "暂无下载任务" : "此分类暂无任务").font(.headline)
+                    if manager.items.isEmpty {
+                        Text("在「下载」页添加文件后，任务会出现在这里。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Button("查看全部任务") { state.filter = .all }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                taskList(visible)
+            }
+        }
+        .task(id: manager.items.contains { $0.status == .downloading }) {
+            state.speeds = DownloadSpeedSamples()
+            while !Task.isCancelled && manager.items.contains(where: { $0.status == .downloading }) {
+                state.speeds.sample(manager.items, at: ProcessInfo.processInfo.systemUptime)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+        .alert("无法打开", isPresented: Binding(get: { state.openError != nil }, set: { if !$0 { state.openError = nil } })) {
+            Button("好") { state.openError = nil }
+        } message: { Text(state.openError ?? "") }
+    }
+
+    private var toolbar: some View {
+        let running = manager.items.filter { $0.status == .downloading || $0.status == .waitingRetry }
+        let paused = manager.items.filter { $0.status == .paused }
+        return HStack {
+            Button {
+                if running.isEmpty {
+                    for item in paused { manager.resume(item.id) }
+                } else {
+                    for item in running { manager.pause(item.id) }
+                }
+            } label: {
+                Label(running.isEmpty && !paused.isEmpty ? "全部继续" : "全部暂停",
+                      systemImage: running.isEmpty && !paused.isEmpty ? "play.fill" : "pause.fill")
+            }
+            .disabled(running.isEmpty && paused.isEmpty)
+            .help("作用于所有分类，不限于当前选中的任务。")
+            Button("清空已完成") { manager.clearCompleted() }
+                .disabled(!manager.canClearCompleted)
+                .help("只移除无需清理网盘副本的已完成记录，不删除文件。")
+            Spacer()
+            Button { open(manager.directory) } label: {
+                Label("打开下载目录", systemImage: "folder")
+            }
+            .help(manager.directory.path)
+        }
+    }
+
+    private func expanded<Key: Hashable>(_ key: Key, in collapsed: Binding<Set<Key>>) -> Binding<Bool> {
+        Binding(get: { !collapsed.wrappedValue.contains(key) }, set: { expanded in
+            if expanded { collapsed.wrappedValue.remove(key) }
+            else { collapsed.wrappedValue.insert(key) }
+        })
+    }
+
+    private func taskList(_ visible: [DownloadItem]) -> some View {
+        let groups = Dictionary(grouping: visible, by: TaskFolder.init)
+        let providers = Dictionary(grouping: groups.keys, by: \.provider)
+        return List(selection: $state.selection) {
+            ForEach(providers.keys.sorted(), id: \.self) { provider in
+                let folders = (providers[provider] ?? []).sorted {
+                    ($0.source, $0.directory.path) < ($1.source, $1.directory.path)
+                }
+                DisclosureGroup(isExpanded: expanded(provider, in: $state.collapsedProviders)) {
+                    ForEach(folders, id: \.self) { folder in
+                        let items = groups[folder] ?? []
+                        DisclosureGroup(isExpanded: expanded(folder, in: $state.collapsedFolders)) {
+                            ForEach(items) { item in
+                                DownloadRow(item: item, manager: manager, speed: state.speeds.rates[item.id]) {
+                                    open(item.destination)
+                                }
+                                .tag(item.id)
+                            }
+                        } label: {
+                            Text("\(folder.source) · \(folder.directory.lastPathComponent) · \(items.count) 个文件")
+                                .font(.callout).foregroundStyle(.secondary).help(folder.directory.path)
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label(provider, systemImage: provider == "直链下载" ? "link" : "icloud")
+                            .font(.headline)
+                        Text("\(folders.reduce(0) { $0 + (groups[$1]?.count ?? 0) })")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 5)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .contextMenu(forSelectionType: UUID.self) { ids in
+            actions(for: visible.filter { ids.contains($0.id) })
+        }
+    }
+
+    @ViewBuilder
+    private func actions(for items: [DownloadItem]) -> some View {
+        let running = items.filter { $0.status == .downloading || $0.status == .waitingRetry }
+        let paused = items.filter { $0.status == .paused }
+        let resumable = paused + items.filter {
+            $0.status == .failed && $0.cloudShare?.phase == .copied && $0.cloudShare?.copiedFileID != nil
+        }
+        let retryable = items.filter { ($0.status == .failed || $0.status == .cancelled) && !manager.isCleaningCopy($0.id) }
+        if !running.isEmpty {
+            Button("暂停（\(running.count)）") { for item in running { manager.pause(item.id) } }
+        }
+        if !resumable.isEmpty {
+            Button("继续（\(resumable.count)）") { for item in resumable { manager.resume(item.id) } }
+        }
+        if !retryable.isEmpty {
+            Button("重新下载（\(retryable.count)）") { for item in retryable { manager.retry(item.id) } }
+        }
+        if !running.isEmpty || !paused.isEmpty {
+            Button("取消下载（\(running.count + paused.count)）", role: .destructive) {
+                for item in running + paused { manager.cancel(item.id) }
+            }
+        }
+        if !retryable.isEmpty {
+            Button("删除并移除（\(retryable.count)）", role: .destructive) {
+                confirmTaskRemoval(Set(retryable.map(\.id)), manager: manager)
+            }
+        }
+        if items.count == 1, let item = items.first, item.status == .completed {
+            Button("打开文件") { open(item.destination) }
+            Button("在 Finder 中定位") { manager.reveal(item.id) }
+        }
+    }
+
+    private func open(_ url: URL?) {
+        guard let url, url.isFileURL, FileManager.default.fileExists(atPath: url.path),
+              NSWorkspace.shared.open(url) else {
+            state.openError = "文件或目录不存在，或系统无法打开。请检查保存位置。"
+            return
+        }
+    }
+}
