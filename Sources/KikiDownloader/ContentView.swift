@@ -412,6 +412,7 @@ struct ContentView: View {
                                 Text("百度分享支持浏览和收藏，暂不支持下载。")
                             } else {
                                 Text(share.shareReference?.cloud == .aliyun || share.shareReference?.cloud == .xunlei
+                                     || share.shareReference?.cloud == .pikpak || share.shareReference?.cloud == .tianyi
                                      ? "分享文件通过转存下载，下载成功后清理副本。"
                                      : "优先免转存下载；失败后自动转存，下载成功后清理副本。")
                             }

@@ -65,14 +65,26 @@ struct XunleiCredential: Codable, Equatable {
     var webSessionStale: Bool? = nil
 }
 
+struct PikPakCredential: Codable, Equatable {
+    let userID: String
+    let accessToken: String
+    let deviceID: String
+    let captchaToken: String?
+}
+
 struct CloudAccount: Codable, Identifiable {
     let id: String
     let name: String
-    let cookies: [CloudCookie]
+    var cookies: [CloudCookie]
     var provider: CloudProvider? = nil
     var aliyunCredential: AliyunCredential? = nil
     var xunleiCredential: XunleiCredential? = nil
     var baiduWebSessionID: UUID? = nil
+    var mobileUserID: String? = nil
+    var pikPakCredential: PikPakCredential? = nil
+    var tianyiUserID: String? = nil
+    var tianyiSessionID: UUID? = nil
+    var pan115UserID: String? = nil
     var cloud: CloudProvider { provider ?? .quark }
 }
 
@@ -224,6 +236,7 @@ final class CloudAccounts: ObservableObject {
               previous.userID == credential.userID, accountID == "xunlei:" + credential.userID else {
             throw CloudError.requestFailed("迅雷续期账号已变更，未保存新验证信息。")
         }
+
         if previous != expected { return accounts[index] }
         guard credential.webSessionID == previous.webSessionID,
               credential.deviceID == previous.deviceID, credential.accessToken == previous.accessToken else {
@@ -231,6 +244,18 @@ final class CloudAccounts: ObservableObject {
         }
         var updated = accounts
         updated[index].xunleiCredential = credential
+        try save(updated, selectedID: selectedID, selectedByProvider: selectedByProvider, changeRevision: false)
+        return updated[index]
+    }
+
+    func updateTianyiCookies(_ cookies: [CloudCookie], accountID: String,
+                             userID: String, sessionID: UUID) throws -> CloudAccount {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID && $0.cloud == .tianyi }),
+              accounts[index].tianyiUserID == userID, accounts[index].tianyiSessionID == sessionID else {
+            throw CloudError.requestFailed("天翼云盘账号已变更，未保存会话信息。")
+        }
+        var updated = accounts
+        updated[index].cookies = cookies
         try save(updated, selectedID: selectedID, selectedByProvider: selectedByProvider, changeRevision: false)
         return updated[index]
     }

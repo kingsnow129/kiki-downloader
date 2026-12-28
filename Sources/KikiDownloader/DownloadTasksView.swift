@@ -80,6 +80,10 @@ private struct TaskFolder: Hashable {
     }
 }
 
+private struct PlaybackSelection: Identifiable {
+    let id: UUID
+}
+
 @MainActor
 private final class DownloadTasksState: ObservableObject {
     @Published var filter = DownloadTaskFilter.all
@@ -88,6 +92,7 @@ private final class DownloadTasksState: ObservableObject {
     @Published var collapsedFolders: Set<TaskFolder> = []
     @Published var speeds = DownloadSpeedSamples()
     @Published var openError: String?
+    @Published var playback: PlaybackSelection?
 }
 
 struct DownloadTasksView: View {
@@ -151,6 +156,9 @@ struct DownloadTasksView: View {
         .alert("无法打开", isPresented: Binding(get: { state.openError != nil }, set: { if !$0 { state.openError = nil } })) {
             Button("好") { state.openError = nil }
         } message: { Text(state.openError ?? "") }
+        .sheet(item: $state.playback) { selection in
+            DownloadPlaybackView(manager: manager, id: selection.id)
+        }
     }
 
     private var toolbar: some View {
@@ -255,9 +263,14 @@ struct DownloadTasksView: View {
                 confirmTaskRemoval(Set(retryable.map(\.id)), manager: manager)
             }
         }
-        if items.count == 1, let item = items.first, item.status == .completed {
-            Button("打开文件") { open(item.destination) }
-            Button("在 Finder 中定位") { manager.reveal(item.id) }
+        if items.count == 1, let item = items.first {
+            if DownloadPlaybackRanges.canPlay(item) {
+                Button("边下边播") { state.playback = PlaybackSelection(id: item.id) }
+            }
+            if item.status == .completed {
+                Button("打开文件") { open(item.destination) }
+                Button("在 Finder 中定位") { manager.reveal(item.id) }
+            }
         }
     }
 

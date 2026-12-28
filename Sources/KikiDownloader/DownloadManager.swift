@@ -56,6 +56,7 @@ struct CloudDriveDownloadState: Codable {
     let fileID: String
     let fileSize: Int64?
     var provider: CloudProvider? = nil
+    var directoryID: String? = nil
 }
 
 struct DownloadItem: Identifiable, Codable {
@@ -331,12 +332,15 @@ final class DownloadManager: NSObject, ObservableObject {
                     var state = CloudShareDownloadState(accountID: accountID, reference: reference,
                                                         directoryID: file.directoryID, fileID: file.entry.id,
                                                         fileSize: file.entry.size)
-                    if reference.cloud == .aliyun || reference.cloud == .xunlei { state.phase = .transfer }
+                    if [.aliyun, .xunlei, .pikpak, .tianyi].contains(reference.cloud) {
+                        state.phase = .transfer
+                    }
                     item.cloudShare = state
                 } else {
                     item.cloudDrive = CloudDriveDownloadState(accountID: accountID, fileID: file.entry.id,
                                                               fileSize: file.entry.size,
-                                                              provider: provider == .quark ? nil : provider)
+                                                              provider: provider == .quark ? nil : provider,
+                                                              directoryID: file.directoryID)
                 }
                 newItems.append(item)
             }
@@ -807,7 +811,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func restoreShareCleanups() {
         var changed = false
         for item in items where item.status == .completed && item.cloudShare?.copiedFileID != nil {
-            if let state = item.cloudShare, state.reference.cloud == .aliyun,
+            if let state = item.cloudShare, [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud),
                state.cleanupRequiresInspection == true || state.cleanupError != nil {
                 if let index = index(for: item.id) {
                     if state.cleanupRequiresInspection != true || state.cleanupError == nil {
@@ -850,7 +854,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     throw CloudError.requestFailed("任务绑定的网盘账号类型不匹配，未执行清理。")
                 }
                 let client = try self.cloudServiceFactory(account)
-                if state.reference.cloud == .aliyun || removeCancelledRecord {
+                if [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud) || removeCancelledRecord {
                     guard let index = self.index(for: id) else { return }
                     self.items[index].cloudShare?.cleanupRequiresInspection = true
                     guard self.saveOrReport() else {
@@ -881,7 +885,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
                 if !self.saveOrReport() {
                     self.items[index].cloudShare?.copiedFileID = copiedID
-                    if state.reference.cloud == .aliyun {
+                    if [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud) {
                         self.items[index].cloudShare?.cleanupRequiresInspection = true
                     }
                     self.items[index].cloudShare?.cleanupError = "副本删除请求已完成，但无法保存清理记录，请检查网盘后重试。"
@@ -960,13 +964,15 @@ final class DownloadManager: NSObject, ObservableObject {
                 client = try cloudServiceFactory(account)
             }
             let url = try await (alternateLink
-                ? client.alternateStoredLink(fileID: state.fileID)
-                : client.storedLink(fileID: state.fileID))
+                ? client.alternateStoredLink(fileID: state.fileID, directoryID: state.directoryID)
+                : client.storedLink(fileID: state.fileID, directoryID: state.directoryID))
+            let downloadCookie = try await client.downloadCookie(for: url)
             if stopSharePreparationIfNeeded(id) { return }
             if alternateLink, refreshURL == nil, let index = self.index(for: id), items[index].url == url {
                 throw CloudError.requestFailed("备用入口返回相同链接，未重复下载。")
             }
-            try beginShareDownload(id, url: url, account: account, usedAlternateLink: alternateLink)
+            try beginShareDownload(id, url: url, account: account, usedAlternateLink: alternateLink,
+                                   downloadCookie: downloadCookie)
         } catch {
             guard let index = index(for: id) else { return }
             if items[index].status == .pausing, let limited = error as? RateLimitError,
@@ -1065,8 +1071,9 @@ final class DownloadManager: NSObject, ObservableObject {
             if recoverMissingCopy, phase == .copied, let copyID = state.copiedFileID {
                 do {
                     let url = try await client.storedLink(fileID: copyID)
+                    let downloadCookie = try await client.downloadCookie(for: url)
                     if stopSharePreparationIfNeeded(id) { return }
-                    try beginShareDownload(id, url: url, account: account)
+                    try beginShareDownload(id, url: url, account: account, downloadCookie: downloadCookie)
                     return
                 } catch is XunleiDriveService.MissingItem {
                     if stopSharePreparationIfNeeded(id) { return }
@@ -1102,7 +1109,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
                 if stopSharePreparationIfNeeded(id) { return }
                 if let directURL {
-                    try beginShareDownload(id, url: directURL, account: account)
+                    let downloadCookie = try await client.downloadCookie(for: directURL)
+                    try beginShareDownload(id, url: directURL, account: account, downloadCookie: downloadCookie)
                     return
                 }
             }
@@ -1120,7 +1128,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard let folderID, !folderID.isEmpty, folderID != "0" else { throw CloudError.invalidResponse }
                 try updateSharePhase(id, .transferRequested)
                 do {
-                    let taskID = try await client.beginTransfer(source: source, directoryID: folderID)
+                    let taskID = try await client.beginTransfer(source: source, directoryID: folderID,
+                                                                directoryName: "Kiki-\(id.uuidString)")
                     guard let index = index(for: id) else { return }
                     items[index].cloudShare?.transferTaskID = taskID
                     try updateSharePhase(id, .transferring)
@@ -1158,14 +1167,17 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard let index = index(for: id), let copiedID = items[index].cloudShare?.copiedFileID else {
                     throw CloudError.invalidResponse
                 }
+                let directoryID = items[index].cloudShare?.temporaryFolderID
                 let url = try await (alternateLink
-                    ? client.alternateStoredLink(fileID: copiedID)
-                    : client.storedLink(fileID: copiedID))
+                    ? client.alternateStoredLink(fileID: copiedID, directoryID: directoryID)
+                    : client.storedLink(fileID: copiedID, directoryID: directoryID))
+                let downloadCookie = try await client.downloadCookie(for: url)
                 if stopSharePreparationIfNeeded(id) { return }
                 if alternateLink, refreshURL == nil, let index = self.index(for: id), items[index].url == url {
                     throw CloudError.requestFailed("备用入口返回相同链接，未重复下载。")
                 }
-                try beginShareDownload(id, url: url, account: account, usedAlternateLink: alternateLink)
+                try beginShareDownload(id, url: url, account: account, usedAlternateLink: alternateLink,
+                                       downloadCookie: downloadCookie)
             }
         } catch {
             guard let index = index(for: id) else { return }
@@ -1254,15 +1266,30 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    @MainActor
     private func beginShareDownload(_ id: UUID, url: URL, account: CloudAccount,
-                                    usedAlternateLink: Bool = false) throws {
+                                    usedAlternateLink: Bool = false,
+                                    downloadCookie: CloudScopedDownloadCookie? = nil) throws {
         guard let index = index(for: id) else { throw CloudError.invalidResponse }
-        let cookies = try CloudCookieJar(account: account,
+        let downloadAccount: CloudAccount
+        if account.cloud == .tianyi {
+            guard let current = cloudAccountLookup?(account.id), current.cloud == .tianyi,
+                  current.tianyiUserID == account.tianyiUserID,
+                  current.tianyiSessionID == account.tianyiSessionID else {
+                throw CloudError.requestFailed("天翼云盘原账号已变更，请重新登录并重试。")
+            }
+            downloadAccount = current
+        } else {
+            downloadAccount = account
+        }
+        let cookies = try CloudCookieJar(account: downloadAccount,
                                          storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+        if let downloadCookie { try cookies.setDownloadCookie(downloadCookie, for: url) }
         let previous = items[index].url
         if previous.scheme != url.scheme || previous.host != url.host
             || previous.port != url.port || previous.path != url.path
-            || (items[index].cloud == .xunlei && items[index].validatorURL.map { $0 != url } == true) {
+            || ([.xunlei, .pikpak, .tianyi, .pan115].contains(items[index].cloud)
+                && items[index].validatorURL.map { $0 != url } == true) {
             items[index].validator = nil
             items[index].validatorURL = nil
         }
@@ -1812,7 +1839,7 @@ extension DownloadManager: URLSessionDataDelegate {
                 }
                 transfer.expected = plan.total
                 self.items[index].validator = plan.validator
-                if self.items[index].cloud == .xunlei, self.items[index].isCloudTask {
+                if [.xunlei, .pikpak, .tianyi, .pan115].contains(self.items[index].cloud), self.items[index].isCloudTask {
                     self.items[index].validatorURL = plan.validator == nil ? nil : response.url
                 }
                 self.items[index].received = transfer.received

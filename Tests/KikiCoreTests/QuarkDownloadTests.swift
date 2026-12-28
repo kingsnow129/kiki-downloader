@@ -16,7 +16,8 @@ private final class ShareAssetProtocol: URLProtocol {
         let validHostAndCookie = (url.host == "assets.example.test" && cookie == nil)
             || (url.host == "dl-pc-zb.drive.quark.cn" && cookie?.contains("__pus=test-auth") == true
                 && cookie?.contains("pan-only") == false && cookie?.contains("expired") == false)
-        let validIdentity = [CloudProvider.quark, .uc, .aliyun, .xunlei].contains { provider in
+            || (url.host == "download.cloud.189.cn" && cookie?.contains("COOKIE_LOGIN_USER=rotated") == true)
+        let validIdentity = [CloudProvider.quark, .uc, .aliyun, .xunlei, .pikpak, .tianyi, .pan115].contains { provider in
             request.value(forHTTPHeaderField: "Referer") == provider.referer
                 && request.value(forHTTPHeaderField: "User-Agent") == provider.userAgent
         }
@@ -95,6 +96,7 @@ private actor FakeShareService: CloudDownloadService {
     var folderCalls = 0
     var pollCalls = 0
     var storedCalls = 0
+    var storedDirectoryIDs: [String?] = []
     var alternateCalls = 0
     var refreshCalls = 0
     var deletedIDs: [String] = []
@@ -187,6 +189,10 @@ private actor FakeShareService: CloudDownloadService {
             : needsSession ? "needs-session" : rejectStoredDownload ? "rejected" : failStored ? "forbidden" : "copied"
         return URL(string: "https://\(assetHost)/\(path)")!
     }
+    func storedLink(fileID: String, directoryID: String?) async throws -> URL {
+        storedDirectoryIDs.append(directoryID)
+        return try await storedLink(fileID: fileID)
+    }
     func alternateStoredLink(fileID: String) async throws -> URL {
         alternateCalls += 1
         guard fileID == "copied-file" || fileID == "shared-file" else { throw CloudError.invalidResponse }
@@ -250,7 +256,9 @@ private struct ShareFixture {
             configuration.protocolClasses = [ShareAssetProtocol.self]
             return configuration
         }
-        reference = try CloudShareReference(input: "https://\(provider.webHost)/s/abc123", passcode: "")
+        let link = provider == .tianyi ? provider.definition.shareURL(id: "abc123")
+            : "https://\(provider.webHost)/s/abc123"
+        reference = try CloudShareReference(input: link, passcode: "")
         entry = try JSONDecoder().decode(CloudFileEntry.self, from: Data(
             #"{"fid":"shared-file","file_name":"original.txt","size":7,"dir":false,"share_fid_token":"token"}"#.utf8
         ))
@@ -272,6 +280,16 @@ private struct ShareFixture {
 
 @Suite
 struct QuarkDownloadTests {
+    @Test @MainActor
+    func newTransferPassesCreatedDirectoryToStoredLink() async throws {
+        let service = FakeShareService()
+        await service.configure(directFailure: true)
+        let fixture = try ShareFixture(service: service, provider: .pan115)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let id = try fixture.add()
+        _ = try await fixture.wait(id) { $0.status == .completed }
+        #expect(await service.storedDirectoryIDs == ["temporary-folder"])
+    }
     @Test @MainActor
     func failedShareRemovalNeedsConfirmationAndPreservesFinishedFiles() async throws {
         let f = try ShareFixture(provider: .xunlei)
@@ -419,15 +437,15 @@ struct QuarkDownloadTests {
         #expect(restored.manager.items.isEmpty)
     }
 
-    @Test @MainActor
-    func aliyunShareStartsWithTransferAndCleansOnlyCopy() async throws {
+    @Test(arguments: [CloudProvider.aliyun, .pikpak, .tianyi]) @MainActor
+    func transferOnlyShareStartsWithTransferAndCleansOnlyCopy(provider: CloudProvider) async throws {
         let service = FakeShareService()
-        let f = try ShareFixture(service: service, provider: .aliyun)
+        let f = try ShareFixture(service: service, provider: provider)
         defer { try? FileManager.default.removeItem(at: f.root) }
         let id = try f.add()
         let completed = try await f.wait(id) { $0.status == .completed || $0.status == .failed }
-        #expect(completed.status == .completed)
-        #expect(completed.cloud == .aliyun)
+        #expect(completed.status == .completed, "\(completed.error ?? "无错误信息")")
+        #expect(completed.cloud == provider)
         for _ in 0..<100 {
             if await service.deletedIDs == ["copied-file"] { break }
             try await Task.sleep(nanoseconds: 20_000_000)
@@ -438,10 +456,34 @@ struct QuarkDownloadTests {
     }
 
     @Test @MainActor
-    func aliyunCleanupRequiresInspectionAfterInterruptedOrFailedAttempt() async throws {
+    func tianyiDownloadUsesRotatedBoundAccountCookies() async throws {
+        let service = FakeShareService()
+        await service.configure(assetHost: "download.cloud.189.cn")
+        let f = try ShareFixture(service: service, provider: .tianyi)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let session = UUID()
+        func account(_ value: String) -> CloudAccount {
+            let cookie = HTTPCookie(properties: [.name: "COOKIE_LOGIN_USER", .value: value,
+                                                 .domain: ".189.cn", .path: "/", .secure: "TRUE"])!
+            return CloudAccount(id: "original", name: "Original", cookies: [CloudCookie(cookie)],
+                                provider: .tianyi, tianyiUserID: "user", tianyiSessionID: session)
+        }
+        var current = account("old")
+        f.manager.cloudAccountLookup = { _ in current }
+        f.manager.cloudServiceFactory = { _ in
+            current = account("rotated")
+            return service
+        }
+        let id = try f.add()
+        let completed = try await f.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "无错误信息")")
+    }
+
+    @Test(arguments: [CloudProvider.aliyun, .pikpak, .tianyi]) @MainActor
+    func cleanupRequiresInspectionAfterInterruptedOrFailedAttempt(provider: CloudProvider) async throws {
         let service = FakeShareService()
         await service.configure(failCleanup: true, delayCleanup: true)
-        let f = try ShareFixture(service: service, provider: .aliyun)
+        let f = try ShareFixture(service: service, provider: provider)
         defer { try? FileManager.default.removeItem(at: f.root) }
         let id = try f.add()
         for _ in 0..<100 {
@@ -449,7 +491,7 @@ struct QuarkDownloadTests {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         #expect(await service.deletedIDs == ["copied-file"])
-        let restored = try ShareFixture(service: service, root: f.root, provider: .aliyun)
+        let restored = try ShareFixture(service: service, root: f.root, provider: provider)
         restored.manager.restoreShareCleanups()
         let pending = try #require(restored.manager.items.first { $0.id == id })
         #expect(pending.cloudShare?.cleanupRequiresInspection == true)
@@ -679,6 +721,38 @@ struct QuarkDownloadTests {
         try Data("bad".utf8).write(to: item.partialURL)
         try JSONEncoder().encode([item]).write(to: f.root.appendingPathComponent("state/tasks.json"))
         let restored = try ShareFixture(service: service, root: f.root, provider: .xunlei)
+        restored.manager.resume(id)
+        let result = try await restored.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(result.status == .completed)
+        #expect(try Data(contentsOf: #require(result.destination)) == Data("content".utf8))
+        #expect(await service.storedCalls == 1)
+    }
+
+    @Test(arguments: [CloudProvider.pikpak, .tianyi], [false, true])
+    @MainActor
+    func changedSignedURLDoesNotAppendToOldPartial(provider: CloudProvider, share: Bool) async throws {
+        let service = FakeShareService()
+        let f = try ShareFixture(service: service, provider: provider)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let id = UUID()
+        let old = URL(string: "https://assets.example.test/copied?old=1")!
+        var item = DownloadItem(id: id, url: old, directory: f.root, name: "original.txt", status: .paused)
+        item.received = 3
+        item.expected = 7
+        item.validator = "\"v1\""
+        item.validatorURL = old
+        item.parallelDisabled = true
+        if share {
+            item.cloudShare = CloudShareDownloadState(accountID: "original", reference: f.reference,
+                directoryID: "0", fileID: f.entry.id, fileSize: 7, phase: .copied,
+                temporaryFolderID: "temporary-folder", copiedFileID: "copied-file")
+        } else {
+            item.cloudDrive = CloudDriveDownloadState(accountID: "original", fileID: f.entry.id,
+                                                       fileSize: 7, provider: provider)
+        }
+        try Data("bad".utf8).write(to: item.partialURL)
+        try JSONEncoder().encode([item]).write(to: f.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: service, root: f.root, provider: provider)
         restored.manager.resume(id)
         let result = try await restored.wait(id) { $0.status == .completed || $0.status == .failed }
         #expect(result.status == .completed)

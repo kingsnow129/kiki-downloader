@@ -31,10 +31,31 @@ struct CloudShareReference: Codable {
                 throw CloudError.requestFailed("百度网盘提取码应为 4 位字母或数字。")
             }
             self.passcode = code
-        } else if cloud == .xunlei, enteredPasscode.isEmpty {
-            let values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
-                .filter { $0.name == "pwd" }.compactMap(\.value) ?? []
-            self.passcode = values.count == 1 ? values[0].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        } else if (cloud == .xunlei || cloud == .mobile || cloud == .pikpak || cloud == .tianyi
+                   || cloud == .pan115), enteredPasscode.isEmpty {
+            var values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .filter { $0.name == (cloud == .pikpak ? "pass_code"
+                    : (cloud == .tianyi ? "accessCode" : (cloud == .pan115 ? "password" : "pwd"))) }
+                .compactMap(\.value) ?? []
+            if cloud == .pan115, let fragment = url.fragment, fragment.hasPrefix("/") {
+                let fragmentValues = URLComponents(string: "https://115.com" + fragment)?.queryItems?
+                    .filter { $0.name == "password" }.compactMap(\.value) ?? []
+                values.append(contentsOf: fragmentValues)
+            }
+            if (cloud == .mobile || cloud == .pikpak || cloud == .tianyi || cloud == .pan115), values.count > 1 {
+                throw CloudError.requestFailed("链接包含多个提取码，请手动填写。")
+            }
+            var code = values.count == 1 ? values[0].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            if cloud == .pan115, code.isEmpty {
+                code = Pan115Provider.commandPasscode(from: url) ?? ""
+            }
+            if cloud == .mobile, code.isEmpty,
+               let match = input.range(of: #"(提取码|访问码|密码)[：:\s]*[A-Za-z0-9]{4,8}(?![A-Za-z0-9])"#,
+                                       options: .regularExpression),
+               let separator = input[match].range(of: #"[A-Za-z0-9]{4,8}$"#, options: .regularExpression) {
+                code = String(input[separator])
+            }
+            self.passcode = code
         } else {
             self.passcode = enteredPasscode
         }
@@ -69,19 +90,31 @@ struct CloudDownloadCandidate {
     let subdirectories: [String]
 }
 
+struct CloudScopedDownloadCookie {
+    let name: String
+    let value: String
+    let host: String
+    let path: String
+}
+
 struct CloudShareSource {
     let shareID: String
     let fileID: String
     let shareToken: String
     let fileToken: String
     let directoryID: String
+    let fileName: String?
+    let fileSize: Int64?
 
-    init(shareID: String, fileID: String, shareToken: String, fileToken: String, directoryID: String = "0") {
+    init(shareID: String, fileID: String, shareToken: String, fileToken: String, directoryID: String = "0",
+         fileName: String? = nil, fileSize: Int64? = nil) {
         self.shareID = shareID
         self.fileID = fileID
         self.shareToken = shareToken
         self.fileToken = fileToken
         self.directoryID = directoryID
+        self.fileName = fileName
+        self.fileSize = fileSize
     }
 }
 
@@ -94,9 +127,13 @@ protocol CloudDownloadService {
     func directLink(source: CloudShareSource) async throws -> URL
     func createTemporaryDirectory(name: String) async throws -> String
     func beginTransfer(source: CloudShareSource, directoryID: String) async throws -> String
+    func beginTransfer(source: CloudShareSource, directoryID: String, directoryName: String) async throws -> String
     func transferResult(taskID: String) async throws -> String
     func storedLink(fileID: String) async throws -> URL
     func alternateStoredLink(fileID: String) async throws -> URL
+    func storedLink(fileID: String, directoryID: String?) async throws -> URL
+    func alternateStoredLink(fileID: String, directoryID: String?) async throws -> URL
+    func downloadCookie(for url: URL) async throws -> CloudScopedDownloadCookie?
     func refreshedAccount(for downloadURL: URL) async throws -> CloudAccount
     func deleteCopy(fileID: String) async throws
     func deleteCopy(fileID: String, sourceID: String, directoryID: String?) async throws
@@ -104,6 +141,20 @@ protocol CloudDownloadService {
 }
 
 extension CloudDownloadService {
+    func storedLink(fileID: String, directoryID: String?) async throws -> URL {
+        try await storedLink(fileID: fileID)
+    }
+
+    func alternateStoredLink(fileID: String, directoryID: String?) async throws -> URL {
+        try await alternateStoredLink(fileID: fileID)
+    }
+
+    func downloadCookie(for url: URL) async throws -> CloudScopedDownloadCookie? { nil }
+
+    func beginTransfer(source: CloudShareSource, directoryID: String, directoryName: String) async throws -> String {
+        try await beginTransfer(source: source, directoryID: directoryID)
+    }
+
     func cleanupTransfer(fileID: String, sourceID: String, directoryID: String?, taskID: UUID) async throws -> TemporaryFolderCleanup {
         try await deleteCopy(fileID: fileID, sourceID: sourceID, directoryID: directoryID)
         return .retained

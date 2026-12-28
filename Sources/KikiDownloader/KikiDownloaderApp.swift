@@ -41,6 +41,9 @@ struct MainWindow: View {
                     CloudWebSessions.cleanupPending(accounts: cloudAccounts, provider: .xunlei)
                     CloudWebSessions.cleanupPending(accounts: cloudAccounts, provider: .baidu)
                 }
+                if TianyiSessionStore.shared == nil {
+                    TianyiSessionStore.shared = TianyiSessionStore(accounts: cloudAccounts)
+                }
                 manager.cloudAccountLookup = { [weak accounts = cloudAccounts] id in
                     accounts?.accounts.first { $0.id == id }
                 }

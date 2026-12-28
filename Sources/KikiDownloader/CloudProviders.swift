@@ -1,7 +1,7 @@
 import Foundation
 
 enum CloudProvider: String, Codable, CaseIterable {
-    case quark, uc, aliyun, xunlei, baidu
+    case quark, uc, aliyun, xunlei, baidu, mobile, pikpak, tianyi, pan115
 
     var definition: any CloudProviderDefinition {
         switch self {
@@ -10,6 +10,10 @@ enum CloudProvider: String, Codable, CaseIterable {
         case .aliyun: return AliyunProvider()
         case .xunlei: return XunleiProvider()
         case .baidu: return BaiduProvider()
+        case .mobile: return MobileProvider()
+        case .pikpak: return PikPakProvider()
+        case .tianyi: return TianyiProvider()
+        case .pan115: return Pan115Provider()
         }
     }
 
@@ -19,7 +23,7 @@ enum CloudProvider: String, Codable, CaseIterable {
     var apiHost: String { definition.apiHost }
     var product: String { definition.product }
     var userAgent: String { definition.userAgent }
-    var referer: String { "https://\(webHost)/" }
+    var referer: String { self == .tianyi ? "https://cloud.189.cn/web/" : "https://\(webHost)/" }
     var origin: String { "https://\(webHost)" }
 }
 
@@ -74,6 +78,14 @@ enum CloudProviders {
             return XunleiDriveService(guest: configuration)
         case .baidu:
             return BaiduShareClient(sessionID: nil)
+        case .mobile:
+            return try MobileDriveService(guest: configuration)
+        case .pikpak:
+            return PikPakDriveService(guest: configuration)
+        case .tianyi:
+            return try TianyiDriveService(guest: configuration)
+        case .pan115:
+            return try Pan115DriveService(guest: configuration)
         }
     }
 
