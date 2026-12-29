@@ -126,6 +126,7 @@ protocol CloudDownloadService {
     func source(share: CloudShareReference, directory: String, fileID: String) async throws -> CloudShareSource
     func directLink(source: CloudShareSource) async throws -> URL
     func createTemporaryDirectory(name: String) async throws -> String
+    func sharedTemporaryDirectory(name: String) async throws -> String
     func beginTransfer(source: CloudShareSource, directoryID: String) async throws -> String
     func beginTransfer(source: CloudShareSource, directoryID: String, directoryName: String) async throws -> String
     func transferResult(taskID: String) async throws -> String
@@ -141,6 +142,10 @@ protocol CloudDownloadService {
 }
 
 extension CloudDownloadService {
+    func sharedTemporaryDirectory(name: String) async throws -> String {
+        try await createTemporaryDirectory(name: name)
+    }
+
     func storedLink(fileID: String, directoryID: String?) async throws -> URL {
         try await storedLink(fileID: fileID)
     }

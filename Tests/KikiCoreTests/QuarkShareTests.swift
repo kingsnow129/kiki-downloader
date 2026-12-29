@@ -3,6 +3,81 @@ import Testing
 import WebKit
 @testable import KikiDownloader
 
+private final class SharedTransitMockProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var calls: [String: [String]] = [:]
+
+    static func recorded(_ key: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls[key] ?? []
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let key = request.value(forHTTPHeaderField: "X-Test-Case") else { return }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func value(_ name: String) -> String? { query.first { $0.name == name }?.value }
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                guard count > 0 else { break }
+                data.append(contentsOf: buffer.prefix(count))
+            }
+        }
+        let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let path = url.path
+        let recorded = path.hasSuffix("/file/delete")
+            ? "\(path):\((payload?["filelist"] as? [String] ?? []).joined(separator: ","))" : path
+        Self.lock.lock()
+        Self.calls[key, default: []].append(recorded)
+        Self.lock.unlock()
+        let result: [String: Any]
+        if path.hasSuffix("/file/info/path_list"),
+           payload?["file_path"] as? [String] == ["/Kiki-Transit"],
+           payload?["namespace"] as? String == "0" {
+            let entry = ["file_path": "/Kiki-Transit", "fid": "shared-id"]
+            if key.hasSuffix("-new") {
+                result = ["code": 0, "data": []]
+            } else if key.hasSuffix("-ambiguous") {
+                result = ["code": 0, "data": [entry, entry]]
+            } else if key.hasSuffix("-missing-data") {
+                result = ["code": 0]
+            } else {
+                result = ["code": 0, "data": [entry]]
+            }
+        } else if path.hasSuffix("/file"), payload?["dir_path"] as? String == "/Kiki-Transit" {
+            result = ["code": 0, "data": ["fid": "shared-id"]]
+        } else if path.hasSuffix("/file/sort"), value("pdir_fid") == "0" {
+            result = ["code": 0, "data": ["list": [[
+                "fid": "shared-id", "file_name": key.hasSuffix("-wrong-folder") ? "other" : "Kiki-Transit",
+                "dir": !key.hasSuffix("-file-folder")
+            ]]], "metadata": ["_total": 1]]
+        } else if path.hasSuffix("/file/sort"), value("pdir_fid") == "shared-id" {
+            let entries: [[String: Any]] = key.hasSuffix("-missing-copy") ? [] : [[
+                "fid": "copy-id", "file_name": "copy", "dir": key.hasSuffix("-directory-copy")
+            ]]
+            result = ["code": 0, "data": ["list": entries], "metadata": ["_total": entries.count]]
+        } else if path.hasSuffix("/file/delete"), payload?["filelist"] as? [String] == ["copy-id"] {
+            result = ["code": 0, "data": [:]]
+        } else {
+            result = ["code": 1, "message": "unexpected request"]
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: result))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class ShareMockProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -205,6 +280,51 @@ private func shareClient(mode: String = "") throws -> any CloudDriveService {
 
 @Suite
 struct QuarkShareTests {
+    private func sharedTransitClient(provider: CloudProvider, scenario: String) throws -> any CloudDriveService {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SharedTransitMockProtocol.self]
+        configuration.httpAdditionalHeaders = ["X-Test-Case": "\(provider.rawValue)-\(scenario)"]
+        let domain = provider == .quark ? ".quark.cn" : ".uc.cn"
+        let cookie = shareCookie("__pus", "test", domain: domain)
+        let account = CloudAccount(id: provider.rawValue, name: "test", cookies: [cookie], provider: provider)
+        return try CloudProviders.service(account: account, configuration: configuration)
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc], ["existing", "new"])
+    func sharedTransitDirectoryIsReusedOrCreated(provider: CloudProvider, scenario: String) async throws {
+        let client = try sharedTransitClient(provider: provider, scenario: scenario)
+        #expect(try await client.sharedTemporaryDirectory(name: "Kiki-Transit") == "shared-id")
+        let calls = SharedTransitMockProtocol.recorded("\(provider.rawValue)-\(scenario)")
+        #expect(calls.filter { $0 == "/1/clouddrive/file" }.count == (scenario == "new" ? 1 : 0))
+        #expect(calls.contains("/1/clouddrive/file/sort"))
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc], ["ambiguous", "missing-data", "wrong-folder", "file-folder"])
+    func sharedTransitDirectoryRequiresVerifiedRootFolder(provider: CloudProvider, scenario: String) async throws {
+        let client = try sharedTransitClient(provider: provider, scenario: scenario)
+        await #expect(throws: (any Error).self) {
+            try await client.sharedTemporaryDirectory(name: "Kiki-Transit")
+        }
+        let calls = SharedTransitMockProtocol.recorded("\(provider.rawValue)-\(scenario)")
+        #expect(!calls.contains("/1/clouddrive/file"))
+        #expect(!calls.contains { $0.contains("/file/delete") })
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc], ["present-copy", "missing-copy", "directory-copy"])
+    func sharedTransitCleanupDeletesOnlyConfirmedCopy(provider: CloudProvider, scenario: String) async throws {
+        let client = try sharedTransitClient(provider: provider, scenario: scenario)
+        if scenario == "present-copy" {
+            try await client.deleteCopy(fileID: "copy-id", sourceID: "source-id", directoryID: "shared-id")
+        } else {
+            await #expect(throws: (any Error).self) {
+                try await client.deleteCopy(fileID: "copy-id", sourceID: "source-id", directoryID: "shared-id")
+            }
+        }
+        let calls = SharedTransitMockProtocol.recorded("\(provider.rawValue)-\(scenario)")
+        let deletions = calls.filter { $0.contains("/file/delete") }
+        #expect(deletions == (scenario == "present-copy" ? ["/1/clouddrive/file/delete:copy-id"] : []))
+    }
+
     @Test @MainActor
     func baiduShareTableReadsOnlyCompleteMatchingDirectory() async throws {
         let browser = CloudWebLoginModel(provider: .baidu)

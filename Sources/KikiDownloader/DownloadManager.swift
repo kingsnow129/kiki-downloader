@@ -45,10 +45,15 @@ struct CloudShareDownloadState: Codable {
     let fileSize: Int64?
     var phase: CloudDownloadPhase = .direct
     var temporaryFolderID: String?
+    var sharedTemporaryFolder: Bool?
     var transferTaskID: String?
     var copiedFileID: String?
     var cleanupError: String?
     var cleanupRequiresInspection: Bool?
+
+    func folderName(taskID: UUID) -> String {
+        sharedTemporaryFolder == true ? "Kiki-Transit" : "Kiki-\(taskID.uuidString)"
+    }
 }
 
 struct CloudDriveDownloadState: Codable {
@@ -239,6 +244,7 @@ func shareDownload412Message(responseURL: URL?, request: URLRequest?, provider: 
 }
 
 final class DownloadManager: NSObject, ObservableObject {
+    private static let sharedCleanupWaiting = "共享中转副本可能仍被其他任务使用，已保留；相关任务结束后可重试清理。"
     @Published private(set) var items: [DownloadItem] = []
     @Published var directory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
     @Published var input = ""
@@ -257,6 +263,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var sharePreparations: [UUID: Task<Void, Never>] = [:]
     @Published private var shareCleanups: [UUID: Task<Void, Never>] = [:]
     private var shareSessionRefreshes: [String: Task<CloudAccount, Error>] = [:]
+    private var sharedFolderOwners: [String: UUID] = [:]
     private var retryTimers: [UUID: DispatchWorkItem] = [:]
     private var retryCounts: [UUID: Int] = [:]
     private var cloudLinkRefreshes: [UUID: Int] = [:]
@@ -893,7 +900,8 @@ final class DownloadManager: NSObject, ObservableObject {
     func restoreShareCleanups() {
         var changed = false
         for item in items where item.status == .completed && item.cloudShare?.copiedFileID != nil {
-            if let state = item.cloudShare, [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud),
+            if let state = item.cloudShare,
+               (state.sharedTemporaryFolder == true || [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud)),
                state.cleanupRequiresInspection == true || state.cleanupError != nil {
                 if let index = index(for: item.id) {
                     if state.cleanupRequiresInspection != true || state.cleanupError == nil {
@@ -921,11 +929,51 @@ final class DownloadManager: NSObject, ObservableObject {
               let copiedID = state.copiedFileID else { return }
         shareCleanups[id] = Task { @MainActor [weak self] in
             guard let self else { return }
+            var retryWaitingShared = false
             defer {
                 self.shareCleanups[id] = nil
+                if retryWaitingShared {
+                    let waiting = self.items.filter { item in
+                        guard item.status == .completed, let share = item.cloudShare else { return false }
+                        return share.sharedTemporaryFolder == true && share.accountID == state.accountID
+                            && share.reference.cloud == state.reference.cloud
+                            && share.temporaryFolderID == state.temporaryFolderID
+                            && share.cleanupError == Self.sharedCleanupWaiting
+                    }
+                    for item in waiting { self.retryShareCleanup(item.id) }
+                }
                 self.finishTerminationIfReady()
             }
             do {
+                if state.sharedTemporaryFolder == true {
+                    let peers = self.items.filter { item in
+                        guard item.id != id, let share = item.cloudShare else { return false }
+                        return share.sharedTemporaryFolder == true && share.accountID == state.accountID
+                            && share.reference.cloud == state.reference.cloud
+                            && share.temporaryFolderID == state.temporaryFolderID
+                    }
+                    let blocked = peers.contains { item in
+                        guard let share = item.cloudShare else { return false }
+                        if share.copiedFileID == copiedID {
+                            return removeCancelledRecord || item.status != .completed
+                        }
+                        return [.transferRequested, .transferring].contains(share.phase)
+                    }
+                    if blocked {
+                        guard let index = self.index(for: id) else { return }
+                        self.items[index].cloudShare?.cleanupError = Self.sharedCleanupWaiting
+                        _ = self.saveOrReport()
+                        return
+                    }
+                    if peers.contains(where: {
+                        $0.cloudShare?.copiedFileID == copiedID && self.shareCleanups[$0.id] != nil
+                    }) {
+                        guard let index = self.index(for: id) else { return }
+                        self.items[index].cloudShare?.cleanupError = "其他任务正在清理共用副本；若未成功，可稍后重试。"
+                        _ = self.saveOrReport()
+                        return
+                    }
+                }
                 guard copiedID != state.fileID, copiedID != state.temporaryFolderID, copiedID != "0" else {
                     throw CloudError.requestFailed("转存文件标识异常，未执行清理。")
                 }
@@ -936,7 +984,8 @@ final class DownloadManager: NSObject, ObservableObject {
                     throw CloudError.requestFailed("任务绑定的网盘账号类型不匹配，未执行清理。")
                 }
                 let client = try self.cloudServiceFactory(account)
-                if [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud) || removeCancelledRecord {
+                if state.sharedTemporaryFolder == true ||
+                    [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud) || removeCancelledRecord {
                     guard let index = self.index(for: id) else { return }
                     self.items[index].cloudShare?.cleanupRequiresInspection = true
                     guard self.saveOrReport() else {
@@ -954,6 +1003,20 @@ final class DownloadManager: NSObject, ObservableObject {
                     }
                     return
                 }
+                let aliases = self.items.filter { item in
+                    guard state.sharedTemporaryFolder == true, item.id != id, item.status == .completed,
+                          let share = item.cloudShare else { return false }
+                    return share.sharedTemporaryFolder == true && share.accountID == state.accountID
+                        && share.reference.cloud == state.reference.cloud
+                        && share.temporaryFolderID == state.temporaryFolderID && share.copiedFileID == copiedID
+                }
+                for alias in aliases {
+                    guard let aliasIndex = self.index(for: alias.id) else { continue }
+                    self.items[aliasIndex].cloudShare?.copiedFileID = nil
+                    self.items[aliasIndex].cloudShare?.cleanupError = nil
+                    self.items[aliasIndex].cloudShare?.cleanupRequiresInspection = nil
+                    self.items[aliasIndex].notice = "已请求删除共用的网盘副本；共享中转目录 \(state.folderName(taskID: id)) 会保留。"
+                }
                 self.items[index].cloudShare?.copiedFileID = nil
                 self.items[index].cloudShare?.cleanupError = nil
                 self.items[index].cloudShare?.cleanupRequiresInspection = nil
@@ -963,14 +1026,23 @@ final class DownloadManager: NSObject, ObservableObject {
                 case .nonEmpty:
                     self.items[index].notice = "网盘副本已清理；Kiki-\(id.uuidString) 临时目录非空，已保留。"
                 case .retained:
-                    self.items[index].notice = "已请求删除网盘副本；Kiki-\(id.uuidString) 临时目录会保留，可自行检查并删除。"
+                    let name = state.folderName(taskID: id)
+                    self.items[index].notice = state.sharedTemporaryFolder == true
+                        ? "已请求删除网盘副本；共享中转目录 \(name) 会保留供后续任务使用。"
+                        : "已请求删除网盘副本；\(name) 临时目录会保留，可自行检查并删除。"
                 }
                 if !self.saveOrReport() {
+                    for alias in aliases {
+                        if let aliasIndex = self.index(for: alias.id) { self.items[aliasIndex] = alias }
+                    }
                     self.items[index].cloudShare?.copiedFileID = copiedID
-                    if [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud) {
+                    if state.sharedTemporaryFolder == true ||
+                        [.aliyun, .pikpak, .tianyi, .pan115].contains(state.reference.cloud) {
                         self.items[index].cloudShare?.cleanupRequiresInspection = true
                     }
                     self.items[index].cloudShare?.cleanupError = "副本删除请求已完成，但无法保存清理记录，请检查网盘后重试。"
+                } else {
+                    retryWaitingShared = state.sharedTemporaryFolder == true
                 }
             } catch {
                 guard let index = self.index(for: id) else { return }
@@ -991,7 +1063,10 @@ final class DownloadManager: NSObject, ObservableObject {
         items[index].cloudShare?.copiedFileID = nil
         items[index].cloudShare?.cleanupError = nil
         items[index].cloudShare?.cleanupRequiresInspection = nil
-        items[index].notice = "已确认网盘副本清理；如 Kiki-\(id.uuidString) 临时目录仍存在，可自行检查并删除。"
+        let name = previous.cloudShare?.folderName(taskID: id) ?? "Kiki-\(id.uuidString)"
+        items[index].notice = previous.cloudShare?.sharedTemporaryFolder == true
+            ? "已确认网盘副本清理；共享中转目录 \(name) 会保留。"
+            : "已确认网盘副本清理；如 \(name) 临时目录仍存在，可自行检查并删除。"
         if !saveOrReport() { items[index] = previous }
     }
 
@@ -1115,6 +1190,18 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     @MainActor
+    private func sharedFolder(taskID: UUID, account: CloudAccount, client: any CloudDownloadService) async throws -> String {
+        let key = "\(account.cloud.rawValue):\(account.id)"
+        while sharedFolderOwners[key] != nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        try Task.checkCancellation()
+        sharedFolderOwners[key] = taskID
+        defer { sharedFolderOwners[key] = nil }
+        return try await client.sharedTemporaryDirectory(name: "Kiki-Transit")
+    }
+
+    @MainActor
     private func prepareShare(_ id: UUID, alternateLink: Bool, previousFailure: String?, refreshURL: URL?,
                               forceRefresh: Bool, recoverMissingCopy: Bool) async {
         defer {
@@ -1147,7 +1234,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 refreshing = false
             }
             if state.phase == .transferRequested {
-                throw CloudError.requestFailed("上次转存结果不确定。请检查原账号网盘中的 Kiki-\(id.uuidString) 临时目录，确认没有遗留副本后再重试。")
+                let warning = state.sharedTemporaryFolder == true ? "共享目录可能含其他任务的副本，请勿删除它们。" : ""
+                throw CloudError.requestFailed("上次转存结果不确定。请检查原账号网盘中的 \(state.folderName(taskID: id)) 中转目录，确认本任务没有遗留副本后再重试。\(warning)")
             }
             var phase = state.phase
             if recoverMissingCopy, phase == .copied, let copyID = state.copiedFileID {
@@ -1212,17 +1300,37 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard let current = index(for: id) else { return }
                 var folderID = items[current].cloudShare?.temporaryFolderID
                 if folderID == nil {
-                    folderID = try await client.createTemporaryDirectory(name: "Kiki-\(id.uuidString)")
+                    let shared = account.cloud == .quark || account.cloud == .uc
+                    folderID = try await (shared
+                        ? sharedFolder(taskID: id, account: account, client: client)
+                        : client.createTemporaryDirectory(name: "Kiki-\(id.uuidString)"))
                     guard let current = index(for: id) else { return }
                     items[current].cloudShare?.temporaryFolderID = folderID
+                    items[current].cloudShare?.sharedTemporaryFolder = shared ? true : nil
                     try persist()
                     if stopSharePreparationIfNeeded(id) { return }
                 }
                 guard let folderID, !folderID.isEmpty, folderID != "0" else { throw CloudError.invalidResponse }
+                guard let folderIndex = index(for: id) else { return }
+                if items[folderIndex].cloudShare?.sharedTemporaryFolder == true {
+                    while shareCleanups.contains(where: { entry in
+                        guard let other = self.items.first(where: { $0.id == entry.key })?.cloudShare else {
+                            return false
+                        }
+                        return other.sharedTemporaryFolder == true && other.accountID == account.id
+                            && other.reference.cloud == account.cloud && other.temporaryFolderID == folderID
+                    }) {
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                        if stopSharePreparationIfNeeded(id) { return }
+                    }
+                }
                 try updateSharePhase(id, .transferRequested)
                 do {
+                    guard let current = index(for: id), let currentState = items[current].cloudShare else {
+                        throw CloudError.invalidResponse
+                    }
                     let taskID = try await client.beginTransfer(source: source, directoryID: folderID,
-                                                                directoryName: "Kiki-\(id.uuidString)")
+                                                                directoryName: currentState.folderName(taskID: id))
                     guard let index = index(for: id) else { return }
                     items[index].cloudShare?.transferTaskID = taskID
                     try updateSharePhase(id, .transferring)
@@ -1281,7 +1389,9 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             if stopSharePreparationIfNeeded(id) {
                 if uncertain, let index = self.index(for: id) {
-                    items[index].error = "转存结果不确定，请检查原账号网盘中的 Kiki-\(id.uuidString) 临时目录后再重试。"
+                    let name = items[index].cloudShare?.folderName(taskID: id) ?? "Kiki-\(id.uuidString)"
+                    let warning = items[index].cloudShare?.sharedTemporaryFolder == true ? "共享目录可能含其他任务的副本，请勿删除它们。" : ""
+                    items[index].error = "转存结果不确定，请检查原账号网盘中的 \(name) 中转目录后再重试。\(warning)"
                     _ = saveOrReport()
                 }
                 return
@@ -1301,10 +1411,12 @@ final class DownloadManager: NSObject, ObservableObject {
                 return
             }
             items[index].status = .failed
+            let folderName = items[index].cloudShare?.folderName(taskID: id) ?? "Kiki-\(id.uuidString)"
             if uncertain {
-                items[index].error = "转存结果不确定：\(error.localizedDescription)\n请检查原账号网盘中的 Kiki-\(id.uuidString) 临时目录，确认没有遗留副本后再重试。"
+                let warning = items[index].cloudShare?.sharedTemporaryFolder == true ? "共享目录可能含其他任务的副本，请勿删除它们。" : ""
+                items[index].error = "转存结果不确定：\(error.localizedDescription)\n请检查原账号网盘中的 \(folderName) 中转目录，确认本任务没有遗留副本后再重试。\(warning)"
             } else if items[index].cloudShare?.phase == .transferring {
-                items[index].error = "转存任务状态未确认：\(error.localizedDescription)。请保留 Kiki-\(id.uuidString) 临时目录并稍后重试。"
+                items[index].error = "转存任务状态未确认：\(error.localizedDescription)。请保留 \(folderName) 中转目录并稍后重试。"
             } else if items[index].cloudShare?.phase == .copied {
                 if error is XunleiDriveService.MissingItem {
                     items[index].error = recoverMissingCopy

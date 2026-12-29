@@ -66,6 +66,11 @@ private struct CommonCloudDownloadPayload: Decodable {
     }
 }
 private struct CommonCloudCreatedDirectory: Decodable { let fid: String }
+private struct CommonCloudPathEntry: Decodable {
+    let path: String
+    let fid: String
+    enum CodingKeys: String, CodingKey { case path = "file_path", fid }
+}
 private struct CommonCloudSaveTask: Decodable {
     let id: String
     enum CodingKeys: String, CodingKey { case id = "task_id" }
@@ -300,6 +305,27 @@ struct CommonCloudDriveService: CloudDriveService {
         return id
     }
 
+    func sharedTemporaryDirectory(name: String) async throws -> String {
+        let path = "/" + name
+        let result: CommonCloudResponse<[CommonCloudPathEntry]> = try await request(
+            path: "file/info/path_list", body: ["file_path": [path], "namespace": "0"]
+        )
+        guard let entries = result.data, entries.allSatisfy({ $0.path == path }),
+              entries.count <= 1 else { throw CloudError.invalidResponse }
+        let id: String
+        if let entry = entries.first {
+            id = entry.fid
+        } else {
+            id = try await createTemporaryDirectory(name: name)
+        }
+        guard !id.isEmpty, id != "0", id != "root" else { throw CloudError.invalidResponse }
+        let root = try await listDrive(directory: "0")
+        guard root.contains(where: { $0.id == id && $0.name == name && $0.isDirectory }) else {
+            throw CloudError.requestFailed("无法确认\(provider.title)共享中转目录的位置和名称，请检查网盘。")
+        }
+        return id
+    }
+
     func beginTransfer(source: CloudShareSource, directoryID: String) async throws -> String {
         let result: CommonCloudResponse<CommonCloudSaveTask> = try await request(
             path: "share/sharepage/save",
@@ -364,6 +390,18 @@ struct CommonCloudDriveService: CloudDriveService {
         if let taskID = result.data?.taskID, !taskID.isEmpty {
             _ = try await waitForTask(taskID: taskID)
         }
+    }
+
+    func deleteCopy(fileID: String, sourceID: String, directoryID: String?) async throws {
+        guard let directoryID, !["", "0", "root", sourceID, fileID].contains(directoryID),
+              !sourceID.isEmpty, !["", "0", "root", sourceID].contains(fileID) else {
+            throw CloudError.requestFailed("转存文件标识异常，未执行清理。")
+        }
+        let matches = try await listDrive(directory: directoryID).filter { $0.id == fileID }
+        guard matches.count == 1, matches[0].isDirectory == false else {
+            throw CloudError.requestFailed("无法确认转存副本仍位于原中转目录，未执行清理，请检查原账号。")
+        }
+        try await deleteCopy(fileID: fileID)
     }
 
     private func downloadURL(_ links: [CommonCloudDownload]?, fileID: String) throws -> URL {

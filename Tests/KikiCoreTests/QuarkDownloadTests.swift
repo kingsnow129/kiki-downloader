@@ -199,6 +199,7 @@ private actor FakeShareService: CloudDownloadService {
     var sourceRateFailures = 0
     var directRateFailures = 0
     var delayCleanup = false
+    var delayFolder = false
     var returnedCopyID = "copied-file"
     var assetHost = "assets.example.test"
     var playbackPath: String?
@@ -207,6 +208,10 @@ private actor FakeShareService: CloudDownloadService {
     var directCalls = 0
     var beginCalls = 0
     var folderCalls = 0
+    var folderNames: [String] = []
+    var sharedFolderID: String?
+    var cleanupInProgress = false
+    var beginDuringCleanup = false
     var pollCalls = 0
     var storedCalls = 0
     var storedDirectoryIDs: [String?] = []
@@ -226,7 +231,7 @@ private actor FakeShareService: CloudDownloadService {
                    rejectStoredDownload: Bool = false, alternateMode: AlternateMode = .same,
                    needsSession: Bool = false, refreshMode: RefreshMode = .failure, delayRefresh: Bool = false,
                    sourceFailures: Int = 0, failStoredConnection: Bool = false, sourceRateFailures: Int = 0,
-                   directRateFailures: Int = 0, slowStored: Bool = false) {
+                   directRateFailures: Int = 0, slowStored: Bool = false, delayFolder: Bool = false) {
         self.directForbidden = directForbidden
         self.directFailure = directFailure
         self.beginFailure = beginFailure
@@ -247,6 +252,7 @@ private actor FakeShareService: CloudDownloadService {
         self.directRateFailures = directRateFailures
         self.slowStored = slowStored
         self.delayCleanup = delayCleanup
+        self.delayFolder = delayFolder
         self.returnedCopyID = returnedCopyID
         self.assetHost = assetHost
     }
@@ -275,11 +281,20 @@ private actor FakeShareService: CloudDownloadService {
     }
     func createTemporaryDirectory(name: String) async throws -> String {
         folderCalls += 1
+        folderNames.append(name)
+        if delayFolder { try await Task.sleep(nanoseconds: 300_000_000) }
         guard name.hasPrefix("Kiki-") else { throw CloudError.invalidResponse }
         return "temporary-folder"
     }
+    func sharedTemporaryDirectory(name: String) async throws -> String {
+        if let sharedFolderID { return sharedFolderID }
+        let id = try await createTemporaryDirectory(name: name)
+        sharedFolderID = id
+        return id
+    }
     func beginTransfer(source: CloudShareSource, directoryID: String) async throws -> String {
         beginCalls += 1
+        if cleanupInProgress { beginDuringCleanup = true }
         guard directoryID == "temporary-folder" else { throw CloudError.invalidResponse }
         if delayBegin { try await Task.sleep(nanoseconds: 300_000_000) }
         switch beginFailure {
@@ -336,6 +351,8 @@ private actor FakeShareService: CloudDownloadService {
     }
     func deleteCopy(fileID: String) async throws {
         deletedIDs.append(fileID)
+        cleanupInProgress = true
+        defer { cleanupInProgress = false }
         if delayCleanup { try await Task.sleep(nanoseconds: 300_000_000) }
         if failCleanup { throw URLError(.networkConnectionLost) }
     }
@@ -399,6 +416,168 @@ private struct ShareFixture {
 
 @Suite
 struct QuarkDownloadTests {
+    @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
+    func sharedTransitCreationIsSerializedAndAccountScoped(provider: CloudProvider) async throws {
+        let first = FakeShareService()
+        let second = FakeShareService()
+        await first.configure(directFailure: true, delayFolder: true)
+        await second.configure(directFailure: true, delayFolder: true)
+        let fixture = try ShareFixture(service: first, provider: provider)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.cloudAccountLookup = { id in
+            ["original", "second"].contains(id)
+                ? CloudAccount(id: id, name: id, cookies: [], provider: provider) : nil
+        }
+        fixture.manager.cloudServiceFactory = { account in
+            if account.id == "original" { return first }
+            if account.id == "second" { return second }
+            throw CloudError.invalidResponse
+        }
+        let firstID = try fixture.add()
+        let secondID = try fixture.add()
+        #expect(fixture.manager.addShare(fixture.reference, entry: fixture.entry, directoryID: "0", accountID: "second"))
+        let thirdID = try #require(fixture.manager.items.first?.id)
+        for id in [firstID, secondID, thirdID] {
+            let item = try await fixture.wait(id) { ($0.status == .completed && $0.cloudShare?.copiedFileID == nil)
+                || $0.status == .failed }
+            #expect(item.status == .completed, "\(item.error ?? "")")
+            #expect(item.cloudShare?.sharedTemporaryFolder == true)
+            #expect(item.notice?.contains("共享中转目录 Kiki-Transit") == true)
+        }
+        #expect(await first.folderCalls == 1)
+        #expect(await first.folderNames == ["Kiki-Transit"])
+        #expect(await first.deletedIDs == ["copied-file"])
+        #expect(await second.folderCalls == 1)
+        #expect(await second.folderNames == ["Kiki-Transit"])
+        #expect(await second.deletedIDs == ["copied-file"])
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
+    func sharedFolderWaitCanBePaused(provider: CloudProvider) async throws {
+        let service = FakeShareService()
+        await service.configure(directFailure: true, delayFolder: true)
+        let fixture = try ShareFixture(service: service, provider: provider)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let first = try fixture.add()
+        for _ in 0..<200 {
+            if await service.folderCalls == 1 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try #require(await service.folderCalls == 1)
+        let second = try fixture.add()
+        for _ in 0..<200 {
+            if await service.sourceCalls == 2 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        fixture.manager.pause(second)
+        let paused = try await fixture.wait(second) { $0.status == .paused }
+        #expect(paused.cloudShare?.temporaryFolderID == nil)
+        let finished = try await fixture.wait(first) { $0.status == .completed || $0.status == .failed }
+        #expect(finished.status == .completed, "\(finished.error ?? "")")
+        #expect(await service.folderCalls == 1)
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
+    func sharedCopyIsNotRemovedWhileAnotherTaskUsesIt(provider: CloudProvider) async throws {
+        let service = FakeShareService()
+        let fixture = try ShareFixture(service: service, provider: provider)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        func item(status: DownloadStatus) -> DownloadItem {
+            var value = DownloadItem(id: UUID(), url: URL(string: "https://assets.example.test/copied")!,
+                                     directory: fixture.root, name: "file", status: status)
+            value.cloudShare = CloudShareDownloadState(
+                accountID: "original", reference: fixture.reference, directoryID: "0", fileID: "shared-file",
+                fileSize: 7, phase: .copied, temporaryFolderID: "temporary-folder",
+                sharedTemporaryFolder: true, copiedFileID: "copied-file"
+            )
+            return value
+        }
+        let completed = item(status: .completed)
+        let paused = item(status: .paused)
+        try JSONEncoder().encode([completed, paused]).write(to: fixture.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: service, root: fixture.root, provider: provider)
+        restored.manager.retryShareCleanup(completed.id)
+        let pending = try await restored.wait(completed.id) { $0.cloudShare?.cleanupError != nil }
+        #expect(pending.cloudShare?.cleanupError?.contains("其他任务使用") == true)
+        #expect(pending.cloudShare?.copiedFileID == "copied-file")
+        #expect(await service.deletedIDs.isEmpty)
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
+    func sharedTransferWaitsForCopyCleanup(provider: CloudProvider) async throws {
+        let service = FakeShareService()
+        await service.configure(directFailure: true, delayCleanup: true)
+        let fixture = try ShareFixture(service: service, provider: provider)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let first = try fixture.add()
+        for _ in 0..<200 {
+            if await service.cleanupInProgress { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try #require(await service.cleanupInProgress)
+        let second = try fixture.add()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(await service.beginCalls == 1)
+        for id in [first, second] {
+            let result = try await fixture.wait(id) { ($0.status == .completed && $0.cloudShare?.copiedFileID == nil)
+                || $0.status == .failed }
+            #expect(result.status == .completed, "\(result.error ?? "")")
+        }
+        #expect(await service.beginCalls == 2)
+        #expect(await service.beginDuringCleanup == false)
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
+    func sharedCleanupWaitsForUnresolvedTransferAndRetries(provider: CloudProvider) async throws {
+        let service = FakeShareService()
+        let fixture = try ShareFixture(service: service, provider: provider)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        var completed = DownloadItem(id: UUID(), url: URL(string: "https://assets.example.test/copied")!,
+                                     directory: fixture.root, name: "first", status: .completed)
+        completed.cloudShare = CloudShareDownloadState(
+            accountID: "original", reference: fixture.reference, directoryID: "0", fileID: "source-one",
+            fileSize: 7, phase: .copied, temporaryFolderID: "temporary-folder",
+            sharedTemporaryFolder: true, copiedFileID: "first-copy"
+        )
+        var pending = DownloadItem(id: UUID(), url: URL(string: fixture.reference.url)!,
+                                   directory: fixture.root, name: "second", status: .paused)
+        pending.cloudShare = CloudShareDownloadState(
+            accountID: "original", reference: fixture.reference, directoryID: "0", fileID: "source-two",
+            fileSize: 7, phase: .transferring, temporaryFolderID: "temporary-folder",
+            sharedTemporaryFolder: true, transferTaskID: "transfer-task"
+        )
+        try JSONEncoder().encode([completed, pending]).write(to: fixture.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: service, root: fixture.root, provider: provider)
+        restored.manager.retryShareCleanup(completed.id)
+        _ = try await restored.wait(completed.id) { $0.cloudShare?.cleanupError != nil }
+        #expect(await service.deletedIDs.isEmpty)
+        restored.manager.resume(pending.id)
+        _ = try await restored.wait(pending.id) { $0.status == .completed && $0.cloudShare?.copiedFileID == nil }
+        _ = try await restored.wait(completed.id) { $0.cloudShare?.copiedFileID == nil }
+        #expect(Set(await service.deletedIDs) == ["first-copy", "copied-file"])
+    }
+
+    @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
+    func existingPerTaskTransitDirectoryIsNotReplaced(provider: CloudProvider) async throws {
+        let service = FakeShareService()
+        let fixture = try ShareFixture(service: service, provider: provider)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        var old = DownloadItem(id: UUID(), url: URL(string: fixture.reference.url)!, directory: fixture.root,
+                               name: "old.txt", status: .paused)
+        old.cloudShare = CloudShareDownloadState(accountID: "original", reference: fixture.reference,
+                                                  directoryID: "0", fileID: "shared-file", fileSize: 7,
+                                                  phase: .transfer, temporaryFolderID: "temporary-folder")
+        try JSONEncoder().encode([old]).write(to: fixture.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: service, root: fixture.root, provider: provider)
+        restored.manager.resume(old.id)
+        let result = try await restored.wait(old.id) { ($0.status == .completed && $0.cloudShare?.copiedFileID == nil)
+            || $0.status == .failed }
+        #expect(result.status == .completed, "\(result.error ?? "")")
+        #expect(result.cloudShare?.sharedTemporaryFolder == nil)
+        #expect(await service.folderCalls == 0)
+        #expect(await service.deletedIDs == ["copied-file"])
+    }
+
     @Test(arguments: [CloudProvider.quark, .xunlei], [false, true])
     @MainActor
     func cloudPlaybackPrioritizesAndResumesPersistedRanges(provider: CloudProvider, isDrive: Bool) async throws {
@@ -1101,10 +1280,10 @@ struct QuarkDownloadTests {
         #expect(completed.status == .completed, "\(completed.error ?? "无错误信息")")
     }
 
-    @Test(arguments: [CloudProvider.aliyun, .pikpak, .tianyi]) @MainActor
+    @Test(arguments: [CloudProvider.aliyun, .pikpak, .tianyi, .quark, .uc]) @MainActor
     func cleanupRequiresInspectionAfterInterruptedOrFailedAttempt(provider: CloudProvider) async throws {
         let service = FakeShareService()
-        await service.configure(failCleanup: true, delayCleanup: true)
+        await service.configure(directFailure: true, failCleanup: true, delayCleanup: true)
         let f = try ShareFixture(service: service, provider: provider)
         defer { try? FileManager.default.removeItem(at: f.root) }
         let id = try f.add()
@@ -2011,6 +2190,9 @@ struct QuarkDownloadTests {
         await service.configure()
         let restored = try ShareFixture(service: service, root: f.root)
         restored.manager.restoreShareCleanups()
+        #expect(restored.manager.items.first?.cloudShare?.cleanupRequiresInspection == true)
+        #expect(await service.deletedIDs == ["copied-file"])
+        restored.manager.retryShareCleanup(id)
         _ = try await restored.wait(id) { $0.status == .completed && $0.cloudShare?.copiedFileID == nil }
         #expect(await service.deletedIDs == ["copied-file", "copied-file"])
         restored.manager.clearCompleted()
