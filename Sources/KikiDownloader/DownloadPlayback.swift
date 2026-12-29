@@ -101,7 +101,6 @@ final class PlaybackStream: @unchecked Sendable {
     private let condition = NSCondition()
     private var item: DownloadItem
     let size: Int64
-    private let initialValidator: String?
     private let requestPriority: ((Int64) -> Void)?
     private let requestProbe: ((Int64, Int64) -> Void)?
     private var failure: Error?
@@ -111,7 +110,6 @@ final class PlaybackStream: @unchecked Sendable {
          requestProbe: ((Int64, Int64) -> Void)? = nil) {
         self.item = item
         size = item.expected
-        initialValidator = item.validator
         self.requestPriority = requestPriority
         self.requestProbe = requestProbe
     }
@@ -125,7 +123,13 @@ final class PlaybackStream: @unchecked Sendable {
             condition.broadcast()
             return
         }
-        if next.status != .completed && next.validator != initialValidator {
+        let resumeIdentity = CloudResumeIdentity(item)
+        let rebound = item.sharedStorage == true && next.sharedStorage == true
+            && item.segments == next.segments && resumeIdentity != nil
+            && resumeIdentity == CloudResumeIdentity(next)
+            && next.checkpointValidator != nil
+            && next.checkpointValidator == (item.checkpointValidator ?? item.validator)
+        if next.status != .completed && next.validator != item.validator && !rebound {
             failure = DownloadPlaybackError.changed
         } else if next.status != .completed && (next.segments != item.segments
                                                 || next.sharedStorage != item.sharedStorage) {

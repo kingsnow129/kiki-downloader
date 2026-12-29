@@ -136,6 +136,27 @@ struct DownloadPlaybackTests {
     }
 
     @Test
+    func streamAcceptsRevalidatedCloudSourceButRejectsChangedSource() throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var download = item(in: root)
+        download.cloudDrive = CloudDriveDownloadState(accountID: "original", fileID: "file",
+                                                      fileSize: 8, provider: .quark)
+        download.segments = [DownloadSegment(start: 0, end: 3), DownloadSegment(start: 4, end: 7)]
+        download.sharedStorage = true
+        let stream = PlaybackStream(item: download)
+        download.checkpointValidator = "\"v1\""
+        download.validator = "\"v2\""
+        stream.update(download)
+        try stream.check()
+        download.cloudDrive = CloudDriveDownloadState(accountID: "original", fileID: "other",
+                                                      fileSize: 8, provider: .quark)
+        download.validator = "\"v3\""
+        stream.update(download)
+        #expect(throws: (any Error).self) { try stream.check() }
+    }
+
+    @Test
     func localPlaybackServesOnlyAuthorizedRanges() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

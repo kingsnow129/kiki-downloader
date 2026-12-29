@@ -98,10 +98,12 @@ private final class PlaybackCloudProtocol: URLProtocol {
             return
         }
         let range = request.value(forHTTPHeaderField: "Range")
+        let validator = url.path == "/playback-new-link" ? "\"v2\"" : "\"v1\""
         let rejected = url.path == "/playback-rejected" && range != nil && range != "bytes=0-0"
         let limited = url.path == "/playback-probe-429" && range == "bytes=0-0"
-        if rejected || limited {
-            let response = HTTPURLResponse(url: url, statusCode: rejected ? 412 : 429, httpVersion: nil,
+        let expired = url.path == "/playback-expired" && range != nil && range != "bytes=0-0"
+        if rejected || limited || expired {
+            let response = HTTPURLResponse(url: url, statusCode: rejected ? 412 : limited ? 429 : 403, httpVersion: nil,
                                            headerFields: ["Content-Length": "0"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocolDidFinishLoading(self)
@@ -113,7 +115,8 @@ private final class PlaybackCloudProtocol: URLProtocol {
             let parts = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
             guard parts.count == 2, let first = Int(parts[0]), let last = Int(parts[1]),
                   first >= 0, last >= first, last < Self.total,
-                  request.value(forHTTPHeaderField: "If-Range") == "\"v1\"" else {
+                  request.value(forHTTPHeaderField: "If-Range") == validator
+                    || (range == "bytes=0-0" && request.value(forHTTPHeaderField: "If-Range") == nil) else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
                 return
             }
@@ -124,7 +127,7 @@ private final class PlaybackCloudProtocol: URLProtocol {
             Self.lock.unlock()
         }
         let partial = range != nil && url.path != "/playback-no-range"
-        var headers = ["Content-Length": "\(end - start + 1)", "ETag": "\"v1\""]
+        var headers = ["Content-Length": "\(end - start + 1)", "ETag": validator]
         if partial {
             let total = url.path == "/playback-wrong-range" ? Self.total - 1 : Self.total
             headers["Content-Range"] = "bytes \(start)-\(end)/\(total)"
@@ -199,6 +202,7 @@ private actor FakeShareService: CloudDownloadService {
     var returnedCopyID = "copied-file"
     var assetHost = "assets.example.test"
     var playbackPath: String?
+    var sourceFileID: String?
     var sourceCalls = 0
     var directCalls = 0
     var beginCalls = 0
@@ -211,6 +215,7 @@ private actor FakeShareService: CloudDownloadService {
     var deletedIDs: [String] = []
 
     func usePlaybackPath(_ path: String) { playbackPath = path }
+    func useSourceFileID(_ fileID: String) { sourceFileID = fileID }
 
     func configure(directForbidden: Bool = false, directFailure: Bool = false,
                    beginFailure: BeginFailure = .none, failPoll: Bool = false,
@@ -257,7 +262,7 @@ private actor FakeShareService: CloudDownloadService {
             throw URLError(.timedOut)
         }
         if delaySource { try await Task.sleep(nanoseconds: 2_000_000_000) }
-        return CloudShareSource(shareID: share.id, fileID: fileID, shareToken: "s", fileToken: "f")
+        return CloudShareSource(shareID: share.id, fileID: sourceFileID ?? fileID, shareToken: "s", fileToken: "f")
     }
     func directLink(source: CloudShareSource) async throws -> URL {
         directCalls += 1
@@ -404,6 +409,7 @@ struct QuarkDownloadTests {
         let fixture = try ShareFixture(service: service, provider: provider, size: size, name: "video.mp4")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let cookies: [CloudCookie]
+        let finalFixture: ShareFixture
         if provider == .quark {
             let cookie = try #require(HTTPCookie(properties: [
                 .name: "__pus", .value: "test-auth", .domain: ".quark.cn", .path: "/", .secure: "TRUE"
@@ -467,15 +473,25 @@ struct QuarkDownloadTests {
         if provider == .quark {
             await service.usePlaybackPath("/playback-new-link")
             restored.manager.resume(id)
-            let failed = try await restored.wait(id) { $0.status == .failed }
-            #expect(failed.canResumeFailed)
-            #expect(failed.error?.contains("地址已改变") == true)
-            #expect(failed.received == paused.received)
-            #expect(FileManager.default.fileExists(atPath: failed.checkpointURL.path))
-            await service.usePlaybackPath("/playback")
+            let switched = try await restored.wait(id) { $0.validator == "\"v2\"" || $0.status == .failed }
+            #expect(switched.status != .failed, "\(switched.error ?? "")")
+            #expect(switched.checkpointValidator == "\"v1\"")
+            #expect(switched.validatorURL?.path == "/playback-new-link")
+            restored.manager.pause(id)
+            let saved = try await restored.wait(id) { $0.status == .paused }
+            #expect(try SharedParallelStorage.readSizes(item: saved, segments: #require(saved.segments)).reduce(0, +)
+                    == saved.received)
+            finalFixture = try ShareFixture(service: service, root: fixture.root, provider: provider,
+                                            size: size, name: "video.mp4")
+            finalFixture.manager.cloudAccountLookup = { $0 == account.id ? account : nil }
+            finalFixture.manager.shareSessionConfiguration = fixture.manager.shareSessionConfiguration
+            #expect(finalFixture.manager.items.first?.received == saved.received)
+            #expect(finalFixture.manager.items.first?.checkpointValidator == "\"v1\"")
+        } else {
+            finalFixture = restored
         }
-        restored.manager.resume(id)
-        let completed = try await restored.wait(id) { $0.status == .completed || $0.status == .failed }
+        finalFixture.manager.resume(id)
+        let completed = try await finalFixture.wait(id) { $0.status == .completed || $0.status == .failed }
         #expect(completed.status == .completed, "\(completed.error ?? "")")
         let url = try #require(completed.destination)
         var expected = Data()
@@ -483,6 +499,147 @@ struct QuarkDownloadTests {
         for _ in 0..<65_536 { expected.append(block) }
         #expect(try Data(contentsOf: url) == expected)
         if isDrive { #expect(await service.deletedIDs.isEmpty) }
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func expiredCloudParallelLinkRefreshesOnce(isDrive: Bool) async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath("/playback-expired")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setPerformance(DownloadPerformance(connections: 1))
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id: UUID
+        if isDrive {
+            let files = [CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])]
+            #expect(fixture.manager.addDriveFiles(files, accountID: "original", provider: .quark))
+            id = try #require(fixture.manager.items.first?.id)
+        } else {
+            id = try fixture.add()
+        }
+        _ = try await fixture.wait(id) { $0.expected == size && $0.received > 0 }
+        await service.usePlaybackPath("/playback-new-link")
+        fixture.manager.prioritizePlayback(id, offset: 7_340_123)
+        let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        let block = Data((0...255).map(UInt8.init))
+        var expected = Data()
+        for _ in 0..<65_536 { expected.append(block) }
+        #expect(try Data(contentsOf: #require(completed.destination)) == expected)
+    }
+
+    @Test(arguments: ["/playback-no-range", "/playback-wrong-range"])
+    @MainActor
+    func refreshedCloudLinkWithoutValidRangePreservesCheckpoint(path: String) async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath(path)
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let id = UUID()
+        var item = DownloadItem(id: id, url: URL(string: "https://assets.example.test/playback")!,
+                                directory: fixture.root, name: "video.mp4", status: .paused)
+        item.received = 3
+        item.expected = size
+        item.validator = "\"v1\""
+        item.validatorURL = item.url
+        item.sharedStorage = true
+        item.segments = (0..<4).map { index in
+            DownloadSegment(start: Int64(index) * size / 4, end: Int64(index + 1) * size / 4 - 1)
+        }
+        item.cloudDrive = CloudDriveDownloadState(accountID: "original", fileID: fixture.entry.id,
+                                                   fileSize: size, provider: .quark)
+        try Data([0, 1, 2]).write(to: item.partialURL)
+        try SharedParallelStorage.checkpointPrefix(item: item, segments: #require(item.segments), length: 3)
+        try JSONEncoder().encode([item]).write(to: fixture.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: service, root: fixture.root, size: size, name: "video.mp4")
+        restored.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        restored.manager.resume(id)
+        let failed = try await restored.wait(id) { $0.status == .failed }
+        #expect(failed.received == 3)
+        #expect(failed.url == item.url)
+        #expect(failed.validator == item.validator)
+        #expect(try Data(contentsOf: item.partialURL) == Data([0, 1, 2]))
+        #expect(try SharedParallelStorage.readSizes(item: failed, segments: #require(failed.segments)).reduce(0, +) == 3)
+    }
+
+    @Test
+    func cloudResumeProbeCancelsWhileWaitingForHeaders() async throws {
+        let jar = try CloudCookieJar(provider: .quark, saved: [],
+                                     storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PlaybackCloudProtocol.self]
+        let probe = CloudResumeProbe(url: URL(string: "https://assets.example.test/playback-delayed-probe")!,
+                                     cookies: jar, expected: 16 * 1024 * 1024, configuration: configuration)
+        let task = Task { try await probe.run() }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
+    @Test @MainActor
+    func changedShareSourceDoesNotResumeOldSegments() async throws {
+        let service = FakeShareService()
+        await service.useSourceFileID("different-file")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let id = UUID()
+        var item = DownloadItem(id: id, url: URL(string: "https://assets.example.test/playback")!,
+                                directory: fixture.root, name: "video.mp4", status: .paused)
+        item.received = 3
+        item.expected = size
+        item.validator = "\"v1\""
+        item.validatorURL = item.url
+        item.sharedStorage = true
+        item.segments = (0..<4).map { index in
+            DownloadSegment(start: Int64(index) * size / 4, end: Int64(index + 1) * size / 4 - 1)
+        }
+        item.cloudShare = CloudShareDownloadState(accountID: "original", reference: fixture.reference,
+                                                  directoryID: "0", fileID: fixture.entry.id, fileSize: size)
+        try Data([0, 1, 2]).write(to: item.partialURL)
+        try SharedParallelStorage.checkpointPrefix(item: item, segments: #require(item.segments), length: 3)
+        try JSONEncoder().encode([item]).write(to: fixture.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: service, root: fixture.root, size: size, name: "video.mp4")
+        restored.manager.resume(id)
+        let failed = try await restored.wait(id) { $0.status == .failed }
+        #expect(await service.directCalls == 0)
+        #expect(failed.received == 3)
+        #expect(try Data(contentsOf: item.partialURL) == Data([0, 1, 2]))
+        #expect(try SharedParallelStorage.readSizes(item: failed, segments: #require(failed.segments)).reduce(0, +) == 3)
+    }
+
+    @Test @MainActor
+    func expiredCloudParallelLinkDoesNotRefreshIndefinitely() async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath("/playback-expired")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setPerformance(DownloadPerformance(connections: 1))
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        _ = try await fixture.wait(id) { $0.expected == size && $0.received > 0 }
+        fixture.manager.prioritizePlayback(id, offset: 7_340_123)
+        let failed = try await fixture.wait(id) { $0.status == .failed }
+        #expect(failed.error?.contains("刷新后仍不可用") == true)
+        #expect(failed.sharedStorage == true)
+        #expect(await service.directCalls == 2)
+        #expect(FileManager.default.fileExists(atPath: failed.checkpointURL.path))
     }
 
     @Test
@@ -514,6 +671,137 @@ struct QuarkDownloadTests {
         #expect(redirected.value(forHTTPHeaderField: "If-Range") == "\"v1\"")
     }
 
+    @Test
+    func cloudResumeProbeScopesRedirectCredentials() async throws {
+        let cookie = try #require(HTTPCookie(properties: [
+            .name: "__pus", .value: "test-auth", .domain: ".drive.quark.cn", .path: "/", .secure: "TRUE"
+        ]))
+        let jar = try CloudCookieJar(provider: .quark, saved: [CloudCookie(cookie)],
+                                     storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PlaybackCloudProtocol.self]
+        let url = try #require(URL(string: "https://dl-pc-zb.drive.quark.cn/playback-delayed-probe"))
+        let probe = CloudResumeProbe(url: url, cookies: jar, expected: 16 * 1024 * 1024,
+                                     configuration: configuration)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: url)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: nil))
+        var proposed = URLRequest(url: try #require(URL(string: "https://external.example.test/video")))
+        proposed.setValue("private", forHTTPHeaderField: "Cookie")
+        proposed.setValue("private", forHTTPHeaderField: "Authorization")
+        var result: URLRequest?
+        probe.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: proposed) {
+            result = $0
+        }
+        let redirected = try #require(result)
+        #expect(redirected.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(redirected.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(redirected.value(forHTTPHeaderField: "Range") == "bytes=0-0")
+        let running = Task { try await probe.run() }
+        running.cancel()
+        await #expect(throws: CancellationError.self) { try await running.value }
+    }
+
+    @Test @MainActor
+    func cloudDownloadAutomaticallyUsesVerifiedRanges() async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath("/playback")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        let active = try await fixture.wait(id) { ($0.sharedStorage == true && $0.received > 0) || $0.status == .failed }
+        #expect(active.status != .failed, "\(active.error ?? "")")
+        #expect(active.segments?.count == 4)
+        #expect(active.validatorURL?.path == "/playback")
+        fixture.manager.pause(id)
+        let paused = try await fixture.wait(id) { $0.status == .paused }
+        #expect(paused.received > 0)
+        fixture.manager.resume(id)
+        let finished = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(finished.status == .completed, "\(finished.error ?? "")")
+        let bytes = try Data(contentsOf: #require(finished.destination))
+        #expect(bytes.count == size)
+        #expect(bytes.enumerated().allSatisfy { $0.element == UInt8($0.offset % 256) })
+    }
+
+    @Test(arguments: ["/playback-no-range", "/playback-wrong-range"])
+    @MainActor
+    func cloudAutoProbeFallsBackToSequential(path: String) async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath(path)
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        let active = try await fixture.wait(id) { $0.received > 0 || $0.status == .failed }
+        #expect(active.status == .downloading, "\(active.error ?? "")")
+        #expect(active.segments == nil)
+        fixture.manager.pause(id)
+        _ = try await fixture.wait(id) { $0.status == .paused }
+    }
+
+    @Test(arguments: ["/playback-probe-429", "/playback-rejected"])
+    @MainActor
+    func cloudAutoParallelPreservesRateLimitAndRejection(path: String) async throws {
+        let service = FakeShareService()
+        await service.usePlaybackPath(path)
+        let fixture = try ShareFixture(service: service, size: 16 * 1024 * 1024, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        let id = try fixture.add()
+        let item = try await fixture.wait(id) { $0.status == .waitingRetry || $0.status == .failed }
+        if path == "/playback-probe-429" {
+            #expect(item.status == .waitingRetry)
+            #expect(item.retryNotBefore != nil)
+            #expect(item.segments == nil)
+            fixture.manager.cancel(id)
+            _ = try await fixture.wait(id) { $0.status == .cancelled }
+        } else {
+            #expect(item.status == .failed)
+            #expect(item.error?.contains("未完成文件已保留") == true)
+            #expect(item.sharedStorage == true)
+            #expect(FileManager.default.fileExists(atPath: item.checkpointURL.path))
+        }
+    }
+
+    @Test
+    func cloudResumeProbeTracks115RedirectLimits() async throws {
+        let jar = try CloudCookieJar(provider: .pan115, saved: [],
+                                     storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PlaybackCloudProtocol.self]
+        let url = URL(string: "https://assets.example.test/playback?c=8")!
+        let probe = CloudResumeProbe(url: url, cookies: jar, expected: 16 * 1024 * 1024,
+                                     configuration: configuration)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: url)
+        let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: nil)!
+        let target = URLRequest(url: URL(string: "https://assets.example.test/playback?c=2")!)
+        var redirected: URLRequest?
+        probe.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: target) {
+            redirected = $0
+        }
+        #expect(redirected != nil)
+        #expect(try await probe.run().connectionLimit == 2)
+    }
+
     @Test(arguments: ["/playback-no-range", "/playback-wrong-range", "/playback-probe-429"])
     @MainActor
     func cloudPlaybackKeepsSequentialDownloadWhenRangeIsUnsupported(path: String) async throws {
@@ -522,6 +810,7 @@ struct QuarkDownloadTests {
         let size: Int64 = 16 * 1024 * 1024
         let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setPerformance(DownloadPerformance(connections: 1))
         fixture.manager.shareSessionConfiguration = {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [PlaybackCloudProtocol.self]
@@ -545,6 +834,7 @@ struct QuarkDownloadTests {
         let size: Int64 = 16 * 1024 * 1024
         let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setPerformance(DownloadPerformance(connections: 1))
         fixture.manager.shareSessionConfiguration = {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [PlaybackCloudProtocol.self]
@@ -569,6 +859,7 @@ struct QuarkDownloadTests {
         let size: Int64 = 16 * 1024 * 1024
         let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setPerformance(DownloadPerformance(connections: 1))
         fixture.manager.shareSessionConfiguration = {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [PlaybackCloudProtocol.self]
@@ -592,6 +883,7 @@ struct QuarkDownloadTests {
         let size: Int64 = 16 * 1024 * 1024
         let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setPerformance(DownloadPerformance(connections: 1))
         fixture.manager.shareSessionConfiguration = {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [PlaybackCloudProtocol.self]

@@ -3,8 +3,8 @@ import Testing
 @testable import KikiDownloader
 
 struct ParallelDownloadTests {
-    @Test @MainActor
-    func playbackPrioritySurvivesPauseAndResume() async throws {
+    @Test(arguments: [2, 4, 8]) @MainActor
+    func playbackPrioritySurvivesPauseAndResume(connections: Int) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -53,6 +53,7 @@ struct ParallelDownloadTests {
         let state = root.appendingPathComponent("state")
         let manager = DownloadManager(stateDirectory: state)
         manager.directory = root
+        manager.setPerformance(DownloadPerformance(connections: connections))
         #expect(manager.add("http://127.0.0.1:\(port)/video.mp4"))
         for _ in 0..<500 {
             if manager.items.first?.sharedStorage == true, (manager.items.first?.received ?? 0) > 0 { break }
@@ -61,6 +62,7 @@ struct ParallelDownloadTests {
         let item = try #require(manager.items.first)
         #expect(item.sharedStorage == true)
         let offset: Int64 = 5_242_999
+        let initialRequestCount = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").count
         let stream = PlaybackStream(item: item) { offset in
             DispatchQueue.main.async { manager.prioritizePlayback(item.id, offset: offset) }
         }
@@ -86,13 +88,13 @@ struct ParallelDownloadTests {
         #expect(ranges.contains { $0.start == offset })
         let requests = try String(contentsOf: log, encoding: .utf8)
         #expect(requests.contains("bytes=\(offset)-"))
-        let windowRequests = requests.split(separator: "\n").compactMap { line -> (Int64, Int64)? in
+        let windowRequests = requests.split(separator: "\n").dropFirst(initialRequestCount).compactMap { line -> (Int64, Int64)? in
             guard line.hasPrefix("bytes=") else { return nil }
             let bounds = line.dropFirst(6).split(separator: "-")
             guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]) else { return nil }
             return (start, end)
         }.filter { $0.0 >= offset && $0.0 < 8 * 1024 * 1024 }
-        #expect(windowRequests.count >= 2)
+        #expect(windowRequests.count >= (connections == 4 ? 2 : 1))
         #expect(windowRequests.allSatisfy { $0.1 - $0.0 + 1 <= 1_048_576 })
         let probe: Int64 = 14_000_123
         manager.prioritizePlayback(item.id, offset: probe, probeEnd: probe + 65_535)
@@ -169,17 +171,23 @@ struct ParallelDownloadTests {
                     active[self.path] = active.get(self.path, 0) + 1
                     with open(sys.argv[1], 'a') as log:
                         log.write(f'{self.path} {requested or "none"} {active[self.path]}\\n')
+                finished = False
                 try:
                     for i in range(start, end + 1, 16384):
+                        if i + 16384 > end:
+                            with lock:
+                                active[self.path] -= 1
+                            finished = True
                         self.wfile.write(content[i:min(i+16384, end+1)])
                         self.wfile.flush()
-                        if not (probe and partial):
+                        if not finished and not (probe and partial):
                             time.sleep(0.004)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 finally:
-                    with lock:
-                        active[self.path] -= 1
+                    if not finished:
+                        with lock:
+                            active[self.path] -= 1
             def log_message(self, format, *args):
                 pass
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -198,13 +206,14 @@ struct ParallelDownloadTests {
         let changed = Data((0..<32768).flatMap { _ in (0...255).reversed().map(UInt8.init) })
         var times: [String: TimeInterval] = [:]
 
-        for endpoint in ["full", "single", "resume", "legacy", "fallback", "changed", "bad-range", "no-validator", "cancel"] {
+        for endpoint in ["full", "single", "resume", "legacy", "legacy-2", "cap-1", "cap-2", "cap-8",
+                         "fallback", "changed", "bad-range", "no-validator", "cancel"] {
             let directory = root.appendingPathComponent(endpoint)
             let state = directory.appendingPathComponent("state")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            if endpoint == "legacy" {
+            if endpoint.hasPrefix("legacy") {
                 try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
-                var legacy = DownloadItem(id: UUID(), url: URL(string: "http://127.0.0.1:\(port)/legacy")!,
+                var legacy = DownloadItem(id: UUID(), url: URL(string: "http://127.0.0.1:\(port)/\(endpoint)")!,
                                           directory: directory, name: "legacy")
                 legacy.status = .paused
                 legacy.validator = "\"v1\""
@@ -220,8 +229,15 @@ struct ParallelDownloadTests {
             }
             let first = DownloadManager(stateDirectory: state)
             first.directory = directory
+            if endpoint == "legacy-2" || endpoint == "cap-2" {
+                first.setPerformance(DownloadPerformance(connections: 2))
+            } else if endpoint == "cap-1" {
+                first.setPerformance(DownloadPerformance(connections: 1))
+            } else if endpoint == "cap-8" {
+                first.setPerformance(DownloadPerformance(connections: 8))
+            }
             let started = Date()
-            if endpoint == "legacy" {
+            if endpoint.hasPrefix("legacy") {
                 #expect(first.items[0].received == 4 * 32_768)
                 #expect(first.items[0].sharedStorage == nil)
                 first.availableDiskSpace = { _ in Int64(original.count) }
@@ -304,9 +320,55 @@ struct ParallelDownloadTests {
         let peak = full.compactMap { Int($0.split(separator: " ").last ?? "") }.max()
         #expect(peak == 4)
         #expect(full.filter { $0.contains("bytes=") && !$0.contains("bytes=0-0 ") }.count == 4)
+        for (endpoint, limit) in [("cap-1", 1), ("cap-2", 2), ("cap-8", 8), ("legacy-2", 2)] {
+            let requests = lines.filter { $0.hasPrefix("/\(endpoint) ") && !$0.contains("bytes=0-0 ") }
+            let measured = try #require(requests.compactMap { Int($0.split(separator: " ").last ?? "") }.max())
+            #expect(measured <= limit, "\(endpoint): peak \(measured)")
+            #expect(measured == limit, "\(endpoint): peak \(measured)")
+        }
         let parallelTime = try #require(times["full"])
         let singleTime = try #require(times["single"])
         #expect(parallelTime < singleTime * 0.8, "parallel=\(parallelTime)s single=\(singleTime)s")
+    }
+
+    @Test @MainActor
+    func performanceSettingsPersistAndValidate() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = DownloadManager(stateDirectory: directory)
+        #expect(manager.performance == DownloadPerformance())
+        for (tier, ceiling) in [(DownloadPerformanceTier.standard, 512), (.boost, 1024), (.overload, 2048)] {
+            manager.setPerformance(DownloadPerformance(tier: tier, connections: ceiling))
+            #expect(manager.performance.connections == ceiling)
+            #expect(manager.performanceError == nil)
+            manager.setPerformance(DownloadPerformance(tier: tier, connections: ceiling + 1))
+            #expect(manager.performance.connections == ceiling)
+            #expect(manager.performanceError != nil)
+        }
+        let restored = DownloadManager(stateDirectory: directory)
+        #expect(restored.performance == DownloadPerformance(tier: .overload, connections: 2048))
+        restored.setPerformance(DownloadPerformance(tier: .standard, connections: 512))
+        #expect(DownloadManager(stateDirectory: directory).performance.connections == 512)
+        restored.setPerformance(DownloadPerformance(connections: 0))
+        #expect(restored.performance.connections == 512)
+        #expect(restored.performanceError != nil)
+    }
+
+    @Test
+    func pan115ConnectionLimitRejectsInvalidAndUsesLowestPositiveValue() throws {
+        let urls = [
+            URL(string: "https://example.test/a?c=0")!,
+            URL(string: "https://example.test/b?c=7&c=3")!
+        ]
+        #expect(try effectiveConnectionLimit(8, provider: .pan115, urls: urls) == 3)
+        #expect(try effectiveConnectionLimit(2, provider: .pan115, urls: urls) == 2)
+        #expect(try effectiveConnectionLimit(8, provider: .quark, urls: urls) == 8)
+        for query in ["c=-1", "c=bad", "c=", "c"] {
+            let url = URL(string: "https://example.test/a?\(query)")!
+            #expect(throws: DownloadPerformanceError.self) {
+                try effectiveConnectionLimit(8, provider: .pan115, urls: [url])
+            }
+        }
     }
 
     @Test

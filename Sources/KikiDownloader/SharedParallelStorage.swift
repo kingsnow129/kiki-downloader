@@ -97,7 +97,8 @@ final class SharedParallelStorage {
             return []
         }
         let checkpoint = try JSONDecoder().decode(SharedCheckpoint.self, from: checkpointData)
-        guard (checkpoint.version == 1 || checkpoint.version == 2), checkpoint.validator == item.validator,
+        guard (checkpoint.version == 1 || checkpoint.version == 2),
+              checkpoint.validator == (item.checkpointValidator ?? item.validator),
               checkpoint.expected == item.expected, checkpoint.segments == segments,
               checkpoint.sizes.count == segments.count, fileSize <= item.expected else {
             throw SharedStorageError.invalidCheckpoint
@@ -192,7 +193,7 @@ final class SharedParallelStorage {
     }
 
     private func saveCheckpoint(_ ranges: [StoredRange]) throws {
-        guard let validator = item.validator else { throw SharedStorageError.invalidCheckpoint }
+        guard let validator = item.checkpointValidator ?? item.validator else { throw SharedStorageError.invalidCheckpoint }
         let checkpoint = SharedCheckpoint(version: 2, validator: validator, expected: item.expected,
                                           segments: segments, sizes: Self.counts(ranges: ranges, segments: segments),
                                           ranges: ranges)

@@ -47,6 +47,7 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 private final class SidebarState: ObservableObject {
     @Published var selection: SidebarSection? = .downloads
     @Published var downloadTab: DownloadTab = .direct
+    @Published var confirmOverload = false
 }
 
 @MainActor
@@ -932,6 +933,58 @@ struct ContentView: View {
                                 .textSelection(.enabled)
                             Button("更改…") { manager.chooseDirectory() }
                         }
+                        HStack(spacing: 12) {
+                            Text("性能模式")
+                            Spacer(minLength: 8)
+                            Picker("性能模式", selection: Binding(
+                                get: { manager.performance.tier },
+                                set: { tier in
+                                    if tier == .overload && manager.performance.tier != .overload {
+                                        sidebar.confirmOverload = true
+                                    } else {
+                                        var value = manager.performance
+                                        value.tier = tier
+                                        value.connections = min(value.connections, tier.ceiling)
+                                        manager.setPerformance(value)
+                                    }
+                                })) {
+                                ForEach(DownloadPerformanceTier.allCases) { tier in
+                                    Text(tier.title).tag(tier)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .fixedSize()
+                        }
+                        HStack {
+                            Text("单文件并发上限")
+                            Spacer()
+                            TextField("单文件并发上限", value: Binding(
+                                get: { manager.performance.connections },
+                                set: { connections in
+                                    var value = manager.performance
+                                    value.connections = connections
+                                    manager.setPerformance(value)
+                                }), format: .number)
+                                .labelsHidden()
+                                .frame(width: 80)
+                            Stepper("", value: Binding(
+                                get: { manager.performance.connections },
+                                set: { connections in
+                                    var value = manager.performance
+                                    value.connections = connections
+                                    manager.setPerformance(value)
+                                }), in: 1...manager.performance.tier.ceiling)
+                                .labelsHidden()
+                            Text("路 / 最多 \(manager.performance.tier.ceiling) 路")
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("设置对新启动或继续的任务生效。高并发可能触发网盘限流或影响磁盘性能，实际并发可能较低。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let error = manager.performanceError {
+                            Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                        }
                     }
                 }
 
@@ -958,6 +1011,16 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollContentBackground(.hidden)
+        .alert("启用超载模式？", isPresented: $sidebar.confirmOverload) {
+            Button("取消", role: .cancel) {}
+            Button("启用") {
+                var value = manager.performance
+                value.tier = .overload
+                manager.setPerformance(value)
+            }
+        } message: {
+            Text("超载模式允许单文件最多 2048 路连接。高并发可能触发网盘限流、临时封禁或降低磁盘性能。")
+        }
     }
 
     private var accountsPage: some View {

@@ -14,6 +14,7 @@ enum ParallelResult {
     case connectionFailed(String)
     case rateLimited(RateLimitError)
     case cloudCachedLinkExpired
+    case cloudLinkExpired
     case cloudRejected(String, URL?, Bool)
     case cloudRemoteFailure(String)
 }
@@ -54,6 +55,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private let requestURL: URL
     private let usedCachedLink: Bool
     private let usedAlternateLink: Bool
+    private let connectionLimit: Int
     private let progress: (Int64) -> Void
     private let completed: (ParallelResult) -> Void
     private let queue = OperationQueue()
@@ -73,7 +75,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     init(item: DownloadItem, segments: [DownloadSegment], validator: String,
          configuration: URLSessionConfiguration = .default,
          cloudCookies: CloudCookieJar? = nil, requestURL: URL? = nil, usedCachedLink: Bool = false,
-         usedAlternateLink: Bool = false,
+         usedAlternateLink: Bool = false, connectionLimit: Int = 4,
          progress: @escaping (Int64) -> Void, completed: @escaping (ParallelResult) -> Void) {
         self.item = item
         self.segments = segments
@@ -82,12 +84,13 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         self.requestURL = requestURL ?? item.url
         self.usedCachedLink = usedCachedLink
         self.usedAlternateLink = usedAlternateLink
+        self.connectionLimit = connectionLimit
         self.progress = progress
         self.completed = completed
         self.sizes = Array(repeating: 0, count: segments.count)
         super.init()
         queue.maxConcurrentOperationCount = 1
-        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.httpMaximumConnectionsPerHost = connectionLimit
         if cloudCookies != nil {
             configuration.httpShouldSetCookies = false
             configuration.urlCredentialStorage = nil
@@ -121,20 +124,17 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                     }
                 }
                 self.notifyProgress()
-                for (index, segment) in self.segments.enumerated() {
-                    if self.sharedStorage != nil {
-                        try self.startSharedSegment(index)
-                        continue
+                if self.sharedStorage != nil {
+                    if self.connectionLimit == 4 {
+                        for index in self.segments.indices {
+                            try self.startSharedSegment(index)
+                        }
+                    } else {
+                        self.playbackScheduling = true
+                        try self.startPlaybackSegments()
                     }
-                    let written = self.sizes[index]
-                    guard written < segment.end - segment.start + 1 else { continue }
-                    let start = segment.start + written
-                    let request = try self.request(start: start, end: segment.end)
-                    let task = self.session.dataTask(with: request)
-                    self.active[task.taskIdentifier] = SegmentTransfer(
-                        task: task, index: index, start: start, end: segment.end, written: written
-                    )
-                    task.resume()
+                } else {
+                    try self.startLegacySegments()
                 }
                 if self.active.isEmpty { self.finish(.completed) }
             } catch {
@@ -184,14 +184,19 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 missing = range.end
             }
             guard missing < requested.end else { return }
-            let covered = self.active.values.contains { $0.start <= missing && missing <= $0.end && !$0.reprioritized }
+            let covering = self.active.values.first {
+                $0.start <= missing && missing <= $0.end && !$0.reprioritized
+            }
             if !self.playbackScheduling {
                 self.playbackScheduling = true
                 for transfer in self.active.values {
                     transfer.reprioritized = true
                     transfer.task.cancel()
                 }
-            } else if !covered && !(existing.map { $0.start <= missing && missing < $0.end } ?? false),
+            } else if let covering, covering.start + covering.written < missing {
+                covering.reprioritized = true
+                covering.task.cancel()
+            } else if covering == nil && !(existing.map { $0.start <= missing && missing < $0.end } ?? false),
                       let transfer = self.active.values.first(where: {
                           !$0.reprioritized && !self.overlaps($0, requested)
                       }) {
@@ -213,9 +218,17 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     private func startPlaybackSegments() throws {
         guard let storage = sharedStorage, stopping == nil else { return }
-        while active.count < 4 {
+        while active.count < connectionLimit {
             let reserved = storage.ranges + active.values.map { StoredRange(start: $0.start, end: $0.end + 1) }
-            let chunkSize: Int64 = playbackWindow == nil && probeWindow == nil ? item.expected : 1_048_576
+            let chunkSize: Int64
+            if playbackWindow != nil || probeWindow != nil {
+                chunkSize = 1_048_576
+            } else if connectionLimit > 4 {
+                let count = Int64(connectionLimit)
+                chunkSize = max(262_144, item.expected / count + (item.expected % count == 0 ? 0 : 1))
+            } else {
+                chunkSize = item.expected
+            }
             let windows = [probeWindow, playbackWindow].compactMap { $0 }
                 + [StoredRange(start: 0, end: item.expected)]
             var selected: (Int, Int64, Int64)?
@@ -226,6 +239,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                     if range.start > cursor { break }
                     cursor = max(cursor, range.end)
                 }
+
                 guard cursor < window.end,
                       let index = segments.firstIndex(where: { $0.start <= cursor && cursor <= $0.end }) else {
                     continue
@@ -238,6 +252,21 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             guard let (index, start, end) = selected else { return }
             let task = session.dataTask(with: try request(start: start, end: end))
             active[task.taskIdentifier] = SegmentTransfer(task: task, index: index, start: start, end: end, written: 0)
+            task.resume()
+        }
+    }
+
+    private func startLegacySegments() throws {
+        guard stopping == nil else { return }
+        for (index, segment) in segments.enumerated() where active.count < connectionLimit {
+            guard !active.values.contains(where: { $0.index == index }) else { continue }
+            let written = sizes[index]
+            guard written < segment.end - segment.start + 1 else { continue }
+            let start = segment.start + written
+            let task = session.dataTask(with: try request(start: start, end: segment.end))
+            active[task.taskIdentifier] = SegmentTransfer(
+                task: task, index: index, start: start, end: segment.end, written: written
+            )
             task.resume()
         }
     }
@@ -340,6 +369,19 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             completionHandler(nil)
             return
         }
+        do {
+            let limit = try effectiveConnectionLimit(connectionLimit, provider: cloudCookies.provider,
+                                                     urls: [response.url, request.url].compactMap { $0 })
+            guard limit == connectionLimit else {
+                stopAll(.failed("115 重定向地址的并发限制已降低，请重试任务。"))
+                completionHandler(nil)
+                return
+            }
+        } catch {
+            stopAll(.failed(error.localizedDescription))
+            completionHandler(nil)
+            return
+        }
         safe.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         safe.setValue("bytes=\(transfer.start)-\(transfer.end)", forHTTPHeaderField: "Range")
         safe.setValue(validator, forHTTPHeaderField: "If-Range")
@@ -379,6 +421,11 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             if cloudCookies != nil, usedCachedLink,
                (300...399).contains(http.statusCode) || [401, 403, 404, 410].contains(http.statusCode) {
                 stopAll(.cloudCachedLinkExpired)
+                completionHandler(.cancel)
+                return
+            }
+            if cloudCookies != nil, [401, 403, 410].contains(http.statusCode) {
+                stopAll(.cloudLinkExpired)
                 completionHandler(.cancel)
                 return
             }
@@ -518,6 +565,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 } else if sharedStorage != nil {
                     if playbackScheduling { try startPlaybackSegments() }
                     else { try startSharedSegment(transfer.index) }
+                } else {
+                    try startLegacySegments()
                 }
             } catch {
                 stopAll(.failed(error.localizedDescription))
