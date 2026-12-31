@@ -1802,12 +1802,12 @@ struct ContentView: View {
                                             manager.setNetworkSettings(settings)
                                     })) {
                                     ForEach([1,2,3,4,5,6,8,10], id: \.self) { value in
-                                        Text("\(value) 个").tag(value)
+                                        Text("\(value)").tag(value)
                                     }
                                 }
                                 .labelsHidden()
                                 .pickerStyle(.menu)
-                                .frame(width: 100, height: 34)
+                                .frame(width: 88, height: 34)
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("机械盘连接上限")
@@ -1864,6 +1864,23 @@ struct ContentView: View {
                                     .toggleStyle(.switch)
                                     .controlSize(.small)
                                 }
+
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text("换链加速")
+                                        .frame(width: 160, alignment: .leading)
+                                    Toggle("开启备用下载入口", isOn: Binding(
+                                        get: { manager.networkSettings.linkPoolEnabled },
+                                        set: { value in
+                                            var settings = manager.networkSettings
+                                            settings.linkPoolEnabled = value
+                                            manager.setNetworkSettings(settings)
+                                        }))
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    Text("速度下降或地址失效时尝试备用入口")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
 
@@ -1908,6 +1925,40 @@ struct ContentView: View {
                                 Text("跟随系统自动切换")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                HStack(spacing: 12) {
+                                    VStack(spacing: 5) {
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .fill(Color(nsColor: .windowBackgroundColor))
+                                            .frame(width: 32, height: 32)
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 7)
+                                                    .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                                            }
+                                        Text("页面底")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    VStack(spacing: 5) {
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .fill(Color(nsColor: .controlBackgroundColor))
+                                            .frame(width: 32, height: 32)
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 7)
+                                                    .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                                            }
+                                        Text("卡片")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    VStack(spacing: 5) {
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .fill(Color.accentColor)
+                                            .frame(width: 32, height: 32)
+                                        Text("主色")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                         }
 
@@ -2131,10 +2182,6 @@ struct ContentView: View {
             presets = [16, 32, 64, 128, 256, 512, 1024, 2048]
                 .filter { $0 <= manager.performance.tier.ceiling }
         }
-        let current = manager.connectionLimit(for: selection.provider)
-        let nearestIndex = presets.indices.min(by: {
-            abs(presets[$0] - current) < abs(presets[$1] - current)
-        }) ?? 0
         let content = VStack(alignment: .leading, spacing: 14) {
             HStack {
                 if let provider = selection.provider {

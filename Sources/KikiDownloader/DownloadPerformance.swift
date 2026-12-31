@@ -52,6 +52,7 @@ struct NetworkDownloadSettings: Codable, Equatable {
     var hddConnectionLimit: Int = 32
     var maxTotalSpeedBytesPerSecond: Int64 = 0
     var followSystemProxy: Bool = true
+    var linkPoolEnabled: Bool = true
 
     var isValid: Bool {
         (1...10).contains(simultaneousTasks)
