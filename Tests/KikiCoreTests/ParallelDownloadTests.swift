@@ -355,6 +355,81 @@ struct ParallelDownloadTests {
     }
 
     @Test
+    func loweringPerformanceTierClampsPerProviderAndDirectLimits() {
+        let value = DownloadPerformance(tier: .overload, connections: 1024, directConnections: 2048,
+                                        providerConnections: ["quark": 1024, "uc": 32])
+        let result = value.selecting(.standard)
+        #expect(result.isValid)
+        #expect(result.connections == 512)
+        #expect(result.directConnections == 512)
+        #expect(result.providerConnections == ["quark": 512, "uc": 32])
+    }
+
+    @Test @MainActor
+    func storageSettingsPersistAndRejectInvalidValues() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = DownloadManager(stateDirectory: directory)
+        manager.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 256, autoClean: false))
+        let restored = DownloadManager(stateDirectory: directory)
+        #expect(restored.downloadStorageSettings == DownloadStorageSettings(bufferMegabytes: 256, autoClean: false))
+        restored.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 42, autoClean: true))
+        #expect(restored.downloadStorageSettings == DownloadStorageSettings(bufferMegabytes: 256, autoClean: false))
+        #expect(restored.downloadStorageSettingsError != nil)
+        try Data("invalid".utf8).write(to: directory.appendingPathComponent("download-storage-settings.json"))
+        let invalid = DownloadManager(stateDirectory: directory)
+        #expect(invalid.downloadStorageSettingsError != nil)
+        #expect(!invalid.downloadStorageSettings.autoClean)
+    }
+
+    @Test
+    func networkSettingsRetainOtherValuesFromLegacyLinkPoolConfigurations() throws {
+        for linkPool in ["", #","linkPoolEnabled":true"#] {
+            let json = """
+            {"simultaneousTasks":2,"hddConnectionLimit":64,"maxTotalSpeedBytesPerSecond":123,
+             "followSystemProxy":false\(linkPool)}
+            """
+            let settings = try JSONDecoder().decode(NetworkDownloadSettings.self, from: Data(json.utf8))
+            #expect(settings.simultaneousTasks == 2)
+            #expect(settings.hddConnectionLimit == 64)
+            #expect(settings.maxTotalSpeedBytesPerSecond == 123)
+            #expect(!settings.followSystemProxy)
+        }
+    }
+
+    @Test
+    func sharedWriteBudgetFlushesWhenAnotherTransferUsesCapacity() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let segments = [DownloadSegment(start: 0, end: 3)]
+        func item() -> DownloadItem {
+            var value = DownloadItem(id: UUID(), url: URL(string: "https://example.com/file")!,
+                                     directory: directory, name: "file")
+            value.expected = 4
+            value.validator = "\"v1\""
+            return value
+        }
+        let firstItem = item()
+        let secondItem = item()
+        let budget = WriteBufferBudget(bytes: 3)
+        let first = try SharedParallelStorage(item: firstItem, segments: segments,
+                                              budget: budget, bufferMegabytes: 64)
+        let second = try SharedParallelStorage(item: secondItem, segments: segments,
+                                               budget: budget, bufferMegabytes: 64)
+        try first.append(Data([1, 2]), at: 0)
+        try second.append(Data([3, 4]), at: 0)
+        #expect(try SharedParallelStorage.readSizes(item: firstItem, segments: segments) == [0])
+        #expect(try SharedParallelStorage.readSizes(item: secondItem, segments: segments) == [2])
+        try first.close(flushPending: true)
+        try second.append(Data([5, 6]), at: 0)
+        #expect(try SharedParallelStorage.readSizes(item: secondItem, segments: segments) == [2])
+        try second.close(flushPending: true)
+        #expect(try Data(contentsOf: secondItem.partialURL) == Data([3, 4, 5, 6]))
+        #expect(try SharedParallelStorage.readSizes(item: secondItem, segments: segments) == [4])
+    }
+
+    @Test
     func pan115ConnectionLimitRejectsInvalidAndUsesLowestPositiveValue() throws {
         let urls = [
             URL(string: "https://example.test/a?c=0")!,

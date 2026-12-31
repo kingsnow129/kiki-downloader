@@ -20,6 +20,42 @@ private struct PendingWrite {
     var data: Data
 }
 
+final class WriteBufferBudget {
+    private let lock = NSLock()
+    private var limit: Int
+    private var reserved = 0
+
+    init(megabytes: Int) {
+        limit = (megabytes == 0 ? 128 : megabytes) * 1024 * 1024
+    }
+
+    init(bytes: Int) {
+        precondition(bytes > 0)
+        limit = bytes
+    }
+
+    func setLimit(megabytes: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        limit = (megabytes == 0 ? 128 : megabytes) * 1024 * 1024
+    }
+
+    func reserve(_ count: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard count <= limit - min(reserved, limit) else { return false }
+        reserved += count
+        return true
+    }
+
+    func release(_ count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        precondition(count >= 0 && count <= reserved)
+        reserved -= count
+    }
+}
+
 final class SharedParallelStorage {
     private let item: DownloadItem
     private let segments: [DownloadSegment]
@@ -29,13 +65,21 @@ final class SharedParallelStorage {
     private var pending: [PendingWrite] = []
     private var bufferedBytes = 0
     private let batchBytes: Int
+    private let budget: WriteBufferBudget?
+    private var reservedBytes = 0
 
-    init(item: DownloadItem, segments: [DownloadSegment]) throws {
+    deinit {
+        budget?.release(reservedBytes)
+    }
+
+    init(item: DownloadItem, segments: [DownloadSegment], budget: WriteBufferBudget? = nil,
+         bufferMegabytes: Int = 0) throws {
         self.item = item
         self.segments = segments
         self.ranges = try Self.readRanges(item: item, segments: segments)
         self.sizes = Self.counts(ranges: ranges, segments: segments)
-        self.batchBytes = Self.batchLimit(for: item.directory)
+        self.budget = budget
+        self.batchBytes = bufferMegabytes == 0 ? Self.batchLimit(for: item.directory) : bufferMegabytes * 1024 * 1024
         if !FileManager.default.fileExists(atPath: item.partialURL.path) {
             guard FileManager.default.createFile(atPath: item.partialURL.path, contents: nil,
                                                  attributes: [.posixPermissions: 0o600]) else {
@@ -148,6 +192,12 @@ final class SharedParallelStorage {
         guard !ranges.contains(where: { $0.start < end && offset < $0.end }) else {
             throw SharedStorageError.invalidCheckpoint
         }
+        var reserved = budget?.reserve(data.count) ?? false
+        if budget != nil && !reserved {
+            try flush()
+            reserved = budget?.reserve(data.count) ?? false
+        }
+        if reserved { reservedBytes += data.count }
         if let position = pending.lastIndex(where: { $0.segment == index }),
            pending[position].offset + Int64(pending[position].data.count) == offset {
             pending[position].data.append(data)
@@ -167,7 +217,7 @@ final class SharedParallelStorage {
         ranges = merged
         sizes = Self.counts(ranges: ranges, segments: segments)
         bufferedBytes += data.count
-        if bufferedBytes >= batchBytes { try flush() }
+        if bufferedBytes >= batchBytes || (budget != nil && !reserved) { try flush() }
     }
 
     func flush() throws {
@@ -180,9 +230,15 @@ final class SharedParallelStorage {
         try saveCheckpoint(ranges)
         pending.removeAll()
         bufferedBytes = 0
+        budget?.release(reservedBytes)
+        reservedBytes = 0
     }
 
     func close(flushPending: Bool) throws {
+        defer {
+            budget?.release(reservedBytes)
+            reservedBytes = 0
+        }
         do {
             if flushPending { try flush() }
         } catch {

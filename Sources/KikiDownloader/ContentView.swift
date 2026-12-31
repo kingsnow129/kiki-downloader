@@ -401,13 +401,24 @@ private struct ThreadSelection: Identifiable {
     var title: String { provider?.title ?? "普通下载" }
 }
 
+private final class ThreadWheelState: ObservableObject {
+    @Published var scrollOffset: CGFloat = 0
+    var scrollEnd: DispatchWorkItem?
+}
+
 private struct ThreadPresetWheel: View {
     let presets: [Int]
     let selection: Int
     let onSelect: (Int) -> Void
+    @GestureState private var dragOffset: CGFloat = 0
+    @StateObject private var state = ThreadWheelState()
+
+    private let itemWidth: CGFloat = 64
+
+    private var selectedIndex: Int { presets.firstIndex(of: selection) ?? 0 }
 
     var body: some View {
-        VStack(spacing: 6) {
+        GeometryReader { geometry in
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color(nsColor: .textBackgroundColor).opacity(0.65))
@@ -419,14 +430,14 @@ private struct ThreadPresetWheel: View {
                 HStack(spacing: 0) {
                     ForEach(Array(presets.enumerated()), id: \.offset) { index, value in
                         let selected = value == selection
-                        let distance = CGFloat(index - (presets.firstIndex(of: selection) ?? 0))
+                        let distance = CGFloat(index - selectedIndex)
                         let isSide = abs(distance) == 1
                         Text("\(value)")
                             .font(.system(size: selected ? 18 : (isSide ? 13 : 11),
                                           weight: selected ? .semibold : .regular,
                                           design: .rounded).monospacedDigit())
                             .foregroundStyle(selected ? Color.primary : Color.secondary)
-                            .frame(width: selected ? 76 : 64, height: 54)
+                            .frame(width: itemWidth, height: 54)
                             .background {
                                 if selected {
                                     RoundedRectangle(cornerRadius: 9)
@@ -440,23 +451,109 @@ private struct ThreadPresetWheel: View {
                             .scaleEffect(isSide ? 0.92 : (selected ? 1 : 0.78))
                             .opacity(distance == 0 ? 1 : (abs(distance) == 1 ? 0.65 : 0.28))
                             .contentShape(Rectangle())
-                            .onTapGesture { onSelect(value) }
+                            .onTapGesture {
+                                state.scrollEnd?.cancel()
+                                state.scrollEnd = nil
+                                state.scrollOffset = 0
+                                onSelect(value)
+                            }
                     }
                 }
+                .frame(width: geometry.size.width, alignment: .leading)
+                .offset(x: geometry.size.width / 2 - itemWidth / 2
+                        - CGFloat(selectedIndex) * itemWidth + state.scrollOffset + dragOffset)
             }
-            .frame(height: 64)
             .clipped()
+            .background(ThreadWheelScrollCapture { delta in
+                state.scrollEnd?.cancel()
+                state.scrollOffset = boundedOffset(state.scrollOffset + delta)
+                let work = DispatchWorkItem {
+                    snap(offset: state.scrollOffset)
+                    state.scrollOffset = 0
+                    state.scrollEnd = nil
+                }
+                state.scrollEnd = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+            })
             .gesture(
                 DragGesture()
+                    .updating($dragOffset) { value, state, _ in
+                        state = boundedOffset(value.translation.width)
+                    }
+                    .onChanged { _ in
+                        state.scrollEnd?.cancel()
+                        state.scrollEnd = nil
+                        state.scrollOffset = 0
+                    }
                     .onEnded { value in
-                        guard let index = presets.firstIndex(of: selection) else { return }
-                        if value.translation.width < -32, index < presets.count - 1 {
-                            onSelect(presets[index + 1])
-                        } else if value.translation.width > 32, index > 0 {
-                            onSelect(presets[index - 1])
-                        }
+                        snap(offset: value.predictedEndTranslation.width)
                     }
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("并发连接数")
+            .accessibilityValue("\(selection) 路")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: onSelect(presets[min(selectedIndex + 1, presets.count - 1)])
+                case .decrement: onSelect(presets[max(selectedIndex - 1, 0)])
+                @unknown default: break
+                }
+            }
+        }
+        .frame(height: 64)
+    }
+
+    private func boundedOffset(_ offset: CGFloat) -> CGFloat {
+        min(CGFloat(selectedIndex) * itemWidth,
+            max(-CGFloat(presets.count - 1 - selectedIndex) * itemWidth, offset))
+    }
+
+    private func snap(offset: CGFloat) {
+        let steps = Int((boundedOffset(offset) / itemWidth).rounded())
+        let index = min(presets.count - 1, max(0, selectedIndex - steps))
+        withAnimation(.easeOut(duration: 0.18)) { onSelect(presets[index]) }
+    }
+}
+
+private struct ThreadWheelScrollCapture: NSViewRepresentable {
+    let onScroll: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ScrollCaptureView {
+        let view = ScrollCaptureView()
+        view.onScroll = onScroll
+        return view
+    }
+
+    func updateNSView(_ view: ScrollCaptureView, context: Context) {
+        view.onScroll = onScroll
+    }
+
+    static func dismantleNSView(_ view: ScrollCaptureView, coordinator: ()) {
+        view.removeMonitor()
+    }
+
+    final class ScrollCaptureView: NSView {
+        var onScroll: ((CGFloat) -> Void)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      !self.isHiddenOrHasHiddenAncestor,
+                      self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+                let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+                    ? event.scrollingDeltaX : event.scrollingDeltaY
+                if delta != 0 { self.onScroll?(event.hasPreciseScrollingDeltas ? delta : delta * 64) }
+                return nil
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
         }
     }
 }
@@ -505,6 +602,9 @@ private final class SidebarState: ObservableObject {
     @Published var loginOptions: ProviderAccountSelection?
     @Published var diskMediaSheet = false
     @Published var threadSelection: ThreadSelection?
+    @Published var threadDraft = 4
+    @Published var diskMediaDraft = DiskMediaMode.auto
+    @Published var confirmDiskMedia = false
 
     func showToast(_ message: String) {
         toast = AppToast(message: message)
@@ -1675,9 +1775,18 @@ struct ContentView: View {
     }
 
     private var settingsPage: some View {
-        ScrollView {
+        GeometryReader { geometry in
+            settingsContent(minWidth: max(900, geometry.size.width))
+        }
+        .task(id: sidebar.selection) {
+            if sidebar.selection == .settings { vlcStatus.detect() }
+        }
+    }
+
+    private func settingsContent(minWidth: CGFloat) -> some View {
+        ScrollView([.horizontal, .vertical]) {
             VStack(alignment: .leading, spacing: 16) {
-                PageHeading(title: "设置", subtitle: "所有改动即时生效，无需保存")
+                PageHeading(title: "设置", subtitle: "设置自动保存；部分更改在新任务启动时生效")
 
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1688,7 +1797,7 @@ struct ContentView: View {
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("性能档位")
-                                        .frame(width: 160, alignment: .leading)
+                                        .frame(width: 112, alignment: .leading)
                                     HStack(spacing: 4) {
                                         ForEach(DownloadPerformanceTier.allCases) { tier in
                                             Button(tier.title) {
@@ -1700,15 +1809,10 @@ struct ContentView: View {
                                                         cancelTitle: "取消",
                                                         destructive: true
                                                     ) {
-                                                        var value = manager.performance
-                                                        value.tier = .overload
-                                                        manager.setPerformance(value)
+                                                        manager.setPerformance(manager.performance.selecting(.overload))
                                                     }
                                                 } else {
-                                                    var value = manager.performance
-                                                    value.tier = tier
-                                                    value.connections = min(value.connections, tier.ceiling)
-                                                    manager.setPerformance(value)
+                                                    manager.setPerformance(manager.performance.selecting(tier))
                                                 }
                                             }
                                             .buttonStyle(DownloadSegmentButtonStyle(
@@ -1725,6 +1829,7 @@ struct ContentView: View {
                                             .stroke(Color(nsColor: .separatorColor).opacity(0.5))
                                     }
                                     Button {
+                                        sidebar.diskMediaDraft = manager.diskMedia
                                         sidebar.diskMediaSheet = true
                                     } label: {
                                         Image(systemName: "internaldrive")
@@ -1744,22 +1849,24 @@ struct ContentView: View {
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("并发设置")
-                                        .frame(width: 160, alignment: .leading)
+                                        .frame(width: 112, alignment: .leading)
                                     HStack(spacing: 0) {
                                         Button {
+                                            sidebar.threadDraft = manager.connectionLimit(for: nil)
                                             sidebar.threadSelection = ThreadSelection(provider: nil)
                                         } label: {
                                             Image(systemName: "arrow.down.circle")
-                                                .frame(width: 32, height: 32)
+                                                .frame(width: 24, height: 32)
                                         }
                                         .buttonStyle(.plain)
                                         ForEach(CloudProvider.allCases, id: \.self) { provider in
                                             Divider().frame(height: 18)
                                             Button {
+                                                sidebar.threadDraft = manager.connectionLimit(for: provider)
                                                 sidebar.threadSelection = ThreadSelection(provider: provider)
                                             } label: {
                                                 providerIcon(provider)
-                                                    .frame(width: 32, height: 32)
+                                                    .frame(width: 24, height: 32)
                                             }
                                             .buttonStyle(.plain)
                                         }
@@ -1773,7 +1880,7 @@ struct ContentView: View {
                                 }
                                 HStack {
                                     Text("")
-                                        .frame(width: 160)
+                                        .frame(width: 112)
                                     Text("设置对新启动或继续的任务生效。高并发可能触发限流或降低磁盘性能。")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -1793,25 +1900,27 @@ struct ContentView: View {
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("同时下载任务数")
-                                        .frame(width: 160, alignment: .leading)
-                                Picker("同时下载任务数", selection: Binding(
+                                        .frame(width: 112, alignment: .leading)
+                                    Picker("同时下载任务数", selection: Binding(
                                         get: { manager.networkSettings.simultaneousTasks },
                                         set: { value in
                                             var settings = manager.networkSettings
                                             settings.simultaneousTasks = min(10, max(1, value))
                                             manager.setNetworkSettings(settings)
-                                    })) {
-                                    ForEach([1,2,3,4,5,6,8,10], id: \.self) { value in
-                                        Text("\(value)").tag(value)
+                                        })) {
+                                        ForEach([1, 2, 3] + (manager.networkSettings.simultaneousTasks > 3
+                                            ? [manager.networkSettings.simultaneousTasks] : []), id: \.self) { value in
+                                            Text("\(value)").tag(value)
+                                        }
                                     }
+                                    .labelsHidden()
+                                    .pickerStyle(.menu)
+                                    .frame(width: 88, height: 34)
                                 }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .frame(width: 88, height: 34)
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("机械盘连接上限")
-                                        .frame(width: 160, alignment: .leading)
+                                        .frame(width: 112, alignment: .leading)
                                     Picker("机械盘连接上限", selection: Binding(
                                         get: { manager.networkSettings.hddConnectionLimit },
                                         set: { value in
@@ -1826,11 +1935,12 @@ struct ContentView: View {
                                     .labelsHidden()
                                     .pickerStyle(.menu)
                                     .frame(width: 120, height: 34)
+                                    .disabled(true)
                                 }
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("全局限速")
-                                        .frame(width: 160, alignment: .leading)
+                                        .frame(width: 112, alignment: .leading)
                                     Picker("全局限速", selection: Binding(
                                         get: { manager.networkSettings.maxTotalSpeedBytesPerSecond },
                                         set: { value in
@@ -1849,11 +1959,16 @@ struct ContentView: View {
                                     .labelsHidden()
                                     .pickerStyle(.menu)
                                     .frame(width: 180, height: 34)
+                                    .disabled(true)
                                 }
+                                Text("机械盘连接上限和全局限速尚未接入，暂不可设置。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("代理")
-                                        .frame(width: 160, alignment: .leading)
+                                        .frame(width: 112, alignment: .leading)
                                     Toggle("跟随 macOS 系统代理", isOn: Binding(
                                         get: { manager.networkSettings.followSystemProxy },
                                         set: { value in
@@ -1867,45 +1982,29 @@ struct ContentView: View {
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("换链加速")
-                                        .frame(width: 160, alignment: .leading)
-                                    Toggle("开启备用下载入口", isOn: Binding(
-                                        get: { manager.networkSettings.linkPoolEnabled },
-                                        set: { value in
-                                            var settings = manager.networkSettings
-                                            settings.linkPoolEnabled = value
-                                            manager.setNetworkSettings(settings)
-                                        }))
+                                        .frame(width: 112, alignment: .leading)
+                                    Toggle("链接池换链加速（暂不可用）", isOn: .constant(false))
                                     .toggleStyle(.switch)
                                     .controlSize(.small)
-                                    Text("速度下降或地址失效时尝试备用入口")
+                                    .disabled(true)
+                                }
+                                HStack(alignment: .top, spacing: 12) {
+                                    Color.clear.frame(width: 112, height: 1)
+                                    Text("额外取链可能触发网盘限速或临时封禁；现有的失效换链不受影响。")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         }
 
-                        SurfaceCard {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Label("存储", systemImage: "externaldrive")
-                                    .font(.headline)
-                                HStack(spacing: 12) {
-                                    Text("下载目录")
-                                        .frame(width: 112, alignment: .leading)
-                                    Spacer(minLength: 8)
-                                    Text(manager.directory.path)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        .textSelection(.enabled)
-                                    Button("更改…") { manager.chooseDirectory() }
-                                        .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
-                                }
-                            }
-                        }
+                        playerSettingsCard
                     }
                     .frame(maxWidth: .infinity)
 
                     VStack(alignment: .leading, spacing: 12) {
+                        storageSettingsCard
+
                         SurfaceCard {
                             VStack(alignment: .leading, spacing: 12) {
                                 Label("外观", systemImage: "paintpalette")
@@ -1962,48 +2061,137 @@ struct ContentView: View {
                             }
                         }
 
-                        SurfaceCard {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Label("播放器", systemImage: "play.rectangle")
-                                        .font(.headline)
-                                    Spacer()
-                                    Text(vlcStatus.ready ? "已就绪" : "未检测到")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(vlcStatus.ready ? Color.green : Color.secondary)
-                                }
-                                Text(vlcStatus.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text("下载中的视频可直接播放已下载部分，无需等下载完成")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                HStack {
-                                    Spacer()
-                                    Button("重新检测") { vlcStatus.detect() }
-                                        .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
-                                    Button("打开下载页") {
-                                        NSWorkspace.shared.open(URL(string: "https://www.videolan.org/vlc/")!)
-                                    }
-                                    .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
-                                }
-                            }
-                        }
                     }
                     .frame(maxWidth: .infinity)
                 }
                 .frame(maxWidth: .infinity)
             }
             .padding(24)
+            .frame(minWidth: minWidth)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollContentBackground(.hidden)
-        .task(id: sidebar.selection) {
-            if sidebar.selection == .settings { vlcStatus.detect() }
+    }
+
+    private var storageSettingsCard: some View {
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 14) {
+                Label("存储", systemImage: "externaldrive")
+                    .font(.headline)
+
+                HStack(alignment: .center, spacing: 8) {
+                    Text("磁盘缓存")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                    Picker("磁盘缓存", selection: Binding(
+                        get: { manager.downloadStorageSettings.bufferMegabytes },
+                        set: { value in
+                            var settings = manager.downloadStorageSettings
+                            settings.bufferMegabytes = value
+                            manager.setDownloadStorageSettings(settings)
+                        })) {
+                        Text("自动").tag(0)
+                        ForEach([64, 128, 256, 512], id: \.self) { value in
+                            Text("\(value)").tag(value)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    Text("MB").font(.caption).foregroundStyle(.secondary)
+                }
+                Text("共写分片的内存预算；自动为 128 MB，写入批量按磁盘类型选择。新任务使用新的写入批量。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(alignment: .top, spacing: 10) {
+                    Text("下载目录").frame(width: 70, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(manager.directory.path)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                                .padding(.horizontal, 7)
+                                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                            Button("更改") { manager.chooseDirectory() }
+                                .buttonStyle(DownloadSecondaryButtonStyle(height: 28))
+                            Button("打开") { manager.openDirectory() }
+                                .buttonStyle(DownloadSecondaryButtonStyle(height: 28))
+                        }
+                        Text("更改目录后新任务使用新目录")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    Text("转存清理").frame(width: 70, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("下载完成后自动清理云盘转存文件", isOn: Binding(
+                            get: { manager.downloadStorageSettings.autoClean },
+                            set: { value in
+                                var settings = manager.downloadStorageSettings
+                                settings.autoClean = value
+                                manager.setDownloadStorageSettings(settings)
+                            }))
+                        .toggleStyle(.checkbox)
+                        Text("关闭后完成的任务保留转存副本；已开始的清理不会中断。")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    Text("严格校验").frame(width: 70, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("下载完成后全量哈希校验", isOn: .constant(false))
+                            .toggleStyle(.checkbox)
+                            .disabled(true)
+                        Text("暂不可用：尚未接入可用于比对的来源哈希。")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let error = manager.downloadStorageSettingsError {
+                    Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                }
+            }
         }
     }
 
-}
+    private var playerSettingsCard: some View {
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("播放器", systemImage: "play.rectangle")
+                        .font(.headline)
+                    Spacer()
+                    Text(vlcStatus.ready ? "已就绪" : "未检测到")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(vlcStatus.ready ? Color.green : Color.secondary)
+                }
+                Text(vlcStatus.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("下载中的视频可直接播放已下载部分，无需等下载完成")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("重新检测") { vlcStatus.detect() }
+                        .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
+                    Button("打开下载页") {
+                        NSWorkspace.shared.open(URL(string: "https://www.videolan.org/vlc/")!)
+                    }
+                    .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
+                }
+            }
+        }
+    }
 
     private var accountsPage: some View {
         ScrollView {
@@ -2171,17 +2359,19 @@ struct ContentView: View {
     }
 
     private func threadSelectionSheet(_ selection: ThreadSelection) -> some View {
-        let presets: [Int]
+        let defaults: [Int]
         if selection.provider == .xunlei {
-            presets = [6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+            defaults = [6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
                 .filter { $0 <= manager.performance.tier.ceiling }
         } else if selection.provider == .pan115 {
-            presets = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+            defaults = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
                 .filter { $0 <= manager.performance.tier.ceiling }
         } else {
-            presets = [16, 32, 64, 128, 256, 512, 1024, 2048]
+            defaults = [16, 32, 64, 128, 256, 512, 1024, 2048]
                 .filter { $0 <= manager.performance.tier.ceiling }
         }
+        let current = manager.connectionLimit(for: selection.provider)
+        let presets = Array(Set(defaults + [current])).sorted()
         let content = VStack(alignment: .leading, spacing: 14) {
             HStack {
                 if let provider = selection.provider {
@@ -2205,16 +2395,14 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Text("并发数")
                 Spacer()
-                Text("\(manager.connectionLimit(for: selection.provider)) 路")
+                Text("\(sidebar.threadDraft) 路")
                     .font(.headline.monospacedDigit())
                     .frame(width: 90, alignment: .trailing)
             }
             ThreadPresetWheel(
                 presets: presets,
-                selection: manager.connectionLimit(for: selection.provider),
-                onSelect: { value in
-                    manager.setConnectionLimit(value, for: selection.provider)
-                }
+                selection: sidebar.threadDraft,
+                onSelect: { sidebar.threadDraft = $0 }
             )
             Text("并非线程越多越快，大多数情况下使用默认即可")
                 .font(.caption)
@@ -2222,11 +2410,17 @@ struct ContentView: View {
             Text("最多可设置 \(manager.performance.tier.ceiling) 路；实际并发受网盘限制。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let error = manager.performanceError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
             HStack {
                 Spacer()
                 Button("取消") { sidebar.threadSelection = nil }
                     .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
-                Button("确定") { sidebar.threadSelection = nil }
+                Button("确定") {
+                    manager.setConnectionLimit(sidebar.threadDraft, for: selection.provider)
+                    if manager.performanceError == nil { sidebar.threadSelection = nil }
+                }
                     .buttonStyle(DownloadPrimaryButtonStyle(height: 32, minWidth: 76))
             }
         }
@@ -2252,8 +2446,8 @@ struct ContentView: View {
             }
 
             Picker("磁盘类型", selection: Binding(
-                get: { manager.diskMedia },
-                set: { manager.setDiskMedia($0) }
+                get: { sidebar.diskMediaDraft },
+                set: { sidebar.diskMediaDraft = $0 }
             )) {
                 ForEach(DiskMediaMode.allCases) { mode in
                     Text(mode.title).tag(mode)
@@ -2263,24 +2457,44 @@ struct ContentView: View {
             .pickerStyle(.radioGroup)
             .padding(.vertical, 4)
 
-            Text(manager.diskMedia == .auto
+            Text(sidebar.diskMediaDraft == .auto
                  ? "软件会读取下载目录所在磁盘类型，并自动选择批量写入方式。"
                  : "手动选择后，所有新建共写下载任务都会使用该磁盘类型。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let error = manager.performanceError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
 
             HStack {
                 Spacer()
                 Button("取消") { sidebar.diskMediaSheet = false }
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
-                Button("确定") { sidebar.diskMediaSheet = false }
+                Button("确定") {
+                    if sidebar.diskMediaDraft != .auto && sidebar.diskMediaDraft != manager.diskMedia {
+                        sidebar.confirmDiskMedia = true
+                    } else {
+                        applyDiskMedia()
+                    }
+                }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(DownloadPrimaryButtonStyle(height: 32, minWidth: 76))
             }
         }
         .padding(20)
         .frame(width: 390)
+        .alert("确认手动指定磁盘类型？", isPresented: $sidebar.confirmDiskMedia) {
+            Button("取消", role: .cancel) {}
+            Button("确认") { applyDiskMedia() }
+        } message: {
+            Text("选择错误的磁盘类型可能导致写入性能下降。设置只影响新建的共写下载任务。")
+        }
+    }
+
+    private func applyDiskMedia() {
+        manager.setDiskMedia(sidebar.diskMediaDraft)
+        if manager.performanceError == nil { sidebar.diskMediaSheet = false }
     }
 
     private func accountManagerSheet(_ provider: CloudProvider) -> some View {
@@ -2768,7 +2982,7 @@ struct DownloadRow: View {
             HStack {
                 Spacer()
                 switch item.status {
-                case .downloading:
+                case .queued, .downloading:
                     Button("暂停") { manager.pause(item.id) }
                     Button("取消") { manager.cancel(item.id) }
                 case .waitingRetry:
@@ -2827,7 +3041,10 @@ struct DownloadRow: View {
             } else if let error = item.cloudShare?.cleanupError {
                 Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
             } else if item.status == .completed, item.cloudShare?.copiedFileID != nil {
-                Text("正在清理或等待清理网盘副本，任务记录暂不能清除。")
+                Text(item.cloudShare?.cleanupAutomatically == false
+                     || (!manager.downloadStorageSettings.autoClean && !manager.isCleaningCopy(item.id))
+                     ? "自动清理已关闭，网盘副本已保留，可手动清理。"
+                     : "正在清理或等待清理网盘副本，任务记录暂不能清除。")
                     .font(.caption).foregroundStyle(.secondary)
             } else if item.status == .cancelled, item.cloudShare?.copiedFileID != nil {
                 Text("网盘副本已保留，点击「删除并移除」可选择是否删除副本。")
@@ -2853,7 +3070,7 @@ struct DownloadRow: View {
         switch item.status {
         case .completed: return .green
         case .failed: return .red
-        case .paused, .waitingRetry: return .orange
+        case .queued, .paused, .waitingRetry: return .orange
         case .cancelled, .cancelling: return .secondary
         default: return .accentColor
         }

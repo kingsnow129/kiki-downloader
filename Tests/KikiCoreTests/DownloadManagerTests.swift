@@ -2,6 +2,57 @@ import Foundation
 import Testing
 @testable import KikiDownloader
 
+private final class QueuedDownloadMockProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var pending: [String: QueuedDownloadMockProtocol] = [:]
+    private static var starts: [String: Int] = [:]
+
+    static func startCount(_ key: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return starts[key, default: 0]
+    }
+
+    static func finish(_ key: String) {
+        lock.lock()
+        let request = pending.removeValue(forKey: key)
+        lock.unlock()
+        guard let request, let url = request.request.url else { return }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Length": "7"])!
+        request.client?.urlProtocol(request, didReceive: response, cacheStoragePolicy: .notAllowed)
+        request.client?.urlProtocol(request, didLoad: Data("content".utf8))
+        request.client?.urlProtocolDidFinishLoading(request)
+    }
+
+    static func clear(_ keys: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for key in keys {
+            pending[key] = nil
+            starts[key] = nil
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "queue.example.test" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let key = request.url?.lastPathComponent else { return }
+        Self.lock.lock()
+        Self.pending[key] = self
+        Self.starts[key, default: 0] += 1
+        Self.lock.unlock()
+    }
+
+    override func stopLoading() {
+        guard let key = request.url?.lastPathComponent else { return }
+        Self.lock.lock()
+        if Self.pending[key] === self { Self.pending[key] = nil }
+        Self.lock.unlock()
+    }
+}
+
 private final class RetryMockProtocol: URLProtocol {
     enum Mode { case partial, timeout, http, parallel, throttle, retryAfter, parallelThrottle, mixed }
     struct State {
@@ -87,6 +138,74 @@ private final class RetryMockProtocol: URLProtocol {
 }
 
 struct DownloadManagerTests {
+    @Test @MainActor
+    func queuedTasksRestoreAsPaused() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let state = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let item = DownloadItem(id: UUID(), url: URL(string: "https://example.test/file")!,
+                                directory: root, name: "file", status: .queued)
+        try JSONEncoder().encode([item]).write(to: state.appendingPathComponent("tasks.json"))
+        let manager = DownloadManager(stateDirectory: state)
+        #expect(manager.items.first?.status == .paused)
+    }
+
+    @Test @MainActor
+    func queuedDownloadsStartWhenSlotsAreReleasedAndCanBePaused() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let keys = (0..<3).map { _ in UUID().uuidString }
+        defer {
+            QueuedDownloadMockProtocol.clear(keys)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        manager.directory = root
+        manager.downloadSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [QueuedDownloadMockProtocol.self]
+            return configuration
+        }
+        var settings = manager.networkSettings
+        settings.simultaneousTasks = 1
+        manager.setNetworkSettings(settings)
+        var ids: [UUID] = []
+        for key in keys {
+            #expect(manager.add("https://queue.example.test/\(key)"))
+            ids.append(try #require(manager.items.first?.id))
+        }
+        #expect(manager.items.first { $0.id == ids[0] }?.status == .downloading)
+        #expect(manager.items.first { $0.id == ids[1] }?.status == .queued)
+        #expect(manager.items.first { $0.id == ids[2] }?.status == .queued)
+        manager.pause(ids[2])
+        #expect(manager.items.first { $0.id == ids[2] }?.status == .paused)
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[0]) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(QueuedDownloadMockProtocol.startCount(keys[0]) == 1)
+        QueuedDownloadMockProtocol.finish(keys[0])
+        _ = try await waitFor(manager, id: ids[1]) { $0.status == .downloading }
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[1]) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(QueuedDownloadMockProtocol.startCount(keys[1]) == 1)
+        manager.resume(ids[2])
+        #expect(manager.items.first { $0.id == ids[2] }?.status == .queued)
+        settings.simultaneousTasks = 2
+        manager.setNetworkSettings(settings)
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[2]) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(QueuedDownloadMockProtocol.startCount(keys[2]) == 1)
+        QueuedDownloadMockProtocol.finish(keys[1])
+        QueuedDownloadMockProtocol.finish(keys[2])
+        for id in ids {
+            let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+            #expect(item.status == .completed)
+        }
+    }
+
     @MainActor
     private func waitFor(_ manager: DownloadManager, id: UUID,
                          until predicate: (DownloadItem) -> Bool) async throws -> DownloadItem {

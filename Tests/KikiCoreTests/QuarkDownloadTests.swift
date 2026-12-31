@@ -416,6 +416,54 @@ private struct ShareFixture {
 
 @Suite
 struct QuarkDownloadTests {
+    @Test @MainActor
+    func disabledAutoCleanupKeepsCompletedCopyAcrossRestart() async throws {
+        let service = FakeShareService()
+        await service.configure(directFailure: true)
+        let fixture = try ShareFixture(service: service)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 0, autoClean: false))
+        let id = try fixture.add()
+        let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed)
+        #expect(completed.cloudShare?.cleanupAutomatically == false)
+        #expect(completed.cloudShare?.copiedFileID == "copied-file")
+        #expect(await service.deletedIDs.isEmpty)
+
+        let restored = try ShareFixture(service: service, root: fixture.root)
+        restored.manager.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 0, autoClean: true))
+        restored.manager.restoreShareCleanups()
+        #expect(!restored.manager.isCleaningCopy(id))
+        #expect(await service.deletedIDs.isEmpty)
+        restored.manager.retryShareCleanup(id)
+        _ = try await restored.wait(id) { $0.cloudShare?.copiedFileID == nil }
+        #expect(await service.deletedIDs == ["copied-file"])
+    }
+
+    @Test @MainActor
+    func automaticCleanupDoesNotRemoveSharedCopyMarkedForRetention() async throws {
+        let fixture = try ShareFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        func completed(retain: Bool) -> DownloadItem {
+            var item = DownloadItem(id: UUID(), url: URL(string: fixture.reference.url)!,
+                                    directory: fixture.root, name: "file", status: .completed)
+            item.cloudShare = CloudShareDownloadState(accountID: "original", reference: fixture.reference,
+                directoryID: "0", fileID: "source", fileSize: 7, phase: .copied,
+                temporaryFolderID: "folder", sharedTemporaryFolder: true, copiedFileID: "copied-file",
+                cleanupAutomatically: !retain)
+            return item
+        }
+        let retained = completed(retain: true)
+        let cleanable = completed(retain: false)
+        try JSONEncoder().encode([retained, cleanable]).write(
+            to: fixture.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: fixture.service, root: fixture.root)
+        restored.manager.restoreShareCleanups()
+        let waiting = try await restored.wait(cleanable.id) { $0.cloudShare?.cleanupError != nil }
+        #expect(waiting.cloudShare?.copiedFileID == "copied-file")
+        #expect(await fixture.service.deletedIDs.isEmpty)
+    }
+
     @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
     func sharedTransitCreationIsSerializedAndAccountScoped(provider: CloudProvider) async throws {
         let first = FakeShareService()
@@ -1145,6 +1193,25 @@ struct QuarkDownloadTests {
         #expect(await f.service.folderCalls == 1)
         #expect(await f.service.beginCalls == 1)
         #expect(await f.service.deletedIDs == ["copied-file"])
+    }
+
+    @Test @MainActor
+    func queuedXunleiRestartRetainsRecoveryIntentAcrossRelaunch() async throws {
+        let fixture = try ShareFixture(provider: .xunlei)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        var item = DownloadItem(id: UUID(), url: URL(string: fixture.reference.url)!,
+                                directory: fixture.root, name: "original.txt", status: .queued)
+        item.recoverMissingCopyOnStart = true
+        item.cloudShare = CloudShareDownloadState(accountID: "original", reference: fixture.reference,
+            directoryID: "0", fileID: "shared-file", fileSize: 7, phase: .copied,
+            temporaryFolderID: "old-folder", transferTaskID: "old-transfer", copiedFileID: "missing-copy")
+        try JSONEncoder().encode([item]).write(to: fixture.root.appendingPathComponent("state/tasks.json"))
+        let restored = try ShareFixture(service: fixture.service, root: fixture.root, provider: .xunlei)
+        #expect(restored.manager.items.first?.status == .paused)
+        restored.manager.resume(item.id)
+        let completed = try await restored.wait(item.id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed)
+        #expect(await fixture.service.beginCalls == 1)
     }
 
     @Test @MainActor

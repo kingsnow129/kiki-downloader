@@ -42,7 +42,7 @@ enum DownloadTaskFilter: String, CaseIterable {
         switch status {
         case .completed: return self == .all || self == .completed
         case .failed, .cancelled: return self == .all || self == .failed
-        case .downloading, .waitingRetry, .pausing, .paused, .cancelling, .finishing:
+        case .queued, .downloading, .waitingRetry, .pausing, .paused, .cancelling, .finishing:
             return self == .all || self == .active
         }
     }
@@ -270,7 +270,7 @@ struct DownloadTasksView: View {
     }
 
     private var toolbar: some View {
-        let running = manager.items.filter { $0.status == .downloading || $0.status == .waitingRetry }
+        let running = manager.items.filter { $0.status == .queued || $0.status == .downloading || $0.status == .waitingRetry }
         let paused = manager.items.filter { $0.status == .paused }
         return HStack {
             Button {
@@ -381,7 +381,7 @@ struct DownloadTasksView: View {
 
     @ViewBuilder
     private func actions(for items: [DownloadItem]) -> some View {
-        let running = items.filter { $0.status == .downloading || $0.status == .waitingRetry }
+        let running = items.filter { $0.status == .queued || $0.status == .downloading || $0.status == .waitingRetry }
         let paused = items.filter { $0.status == .paused }
         let resumable = paused + items.filter(\.canResumeFailed)
         let retryable = items.filter { ($0.status == .failed || $0.status == .cancelled) && !manager.isCleaningCopy($0.id) }

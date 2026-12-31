@@ -56,6 +56,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private let usedCachedLink: Bool
     private let usedAlternateLink: Bool
     private let connectionLimit: Int
+    private let bufferBudget: WriteBufferBudget?
+    private let bufferMegabytes: Int
     private let progress: (Int64) -> Void
     private let completed: (ParallelResult) -> Void
     private let queue = OperationQueue()
@@ -76,6 +78,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
          configuration: URLSessionConfiguration = .default,
          cloudCookies: CloudCookieJar? = nil, requestURL: URL? = nil, usedCachedLink: Bool = false,
          usedAlternateLink: Bool = false, connectionLimit: Int = 4,
+         bufferBudget: WriteBufferBudget? = nil, bufferMegabytes: Int = 0,
          progress: @escaping (Int64) -> Void, completed: @escaping (ParallelResult) -> Void) {
         self.item = item
         self.segments = segments
@@ -85,6 +88,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         self.usedCachedLink = usedCachedLink
         self.usedAlternateLink = usedAlternateLink
         self.connectionLimit = connectionLimit
+        self.bufferBudget = bufferBudget
+        self.bufferMegabytes = bufferMegabytes
         self.progress = progress
         self.completed = completed
         self.sizes = Array(repeating: 0, count: segments.count)
@@ -103,7 +108,9 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             guard !self.ended else { return }
             do {
                 if self.item.sharedStorage == true {
-                    let storage = try SharedParallelStorage(item: self.item, segments: self.segments)
+                    let storage = try SharedParallelStorage(item: self.item, segments: self.segments,
+                                                            budget: self.bufferBudget,
+                                                            bufferMegabytes: self.bufferMegabytes)
                     self.sharedStorage = storage
                     self.sizes = storage.sizes
                     self.startFlushTimer()

@@ -4,10 +4,11 @@ import Foundation
 import KikiCore
 
 enum DownloadStatus: String, Codable {
-    case downloading, waitingRetry, pausing, paused, cancelling, finishing, completed, failed, cancelled
+    case queued, downloading, waitingRetry, pausing, paused, cancelling, finishing, completed, failed, cancelled
 
     var label: String {
         switch self {
+        case .queued: return "等待下载"
         case .downloading: return "下载中"
         case .waitingRetry: return "等待重试"
         case .pausing: return "正在暂停"
@@ -50,6 +51,7 @@ struct CloudShareDownloadState: Codable {
     var copiedFileID: String?
     var cleanupError: String?
     var cleanupRequiresInspection: Bool?
+    var cleanupAutomatically: Bool?
 
     func folderName(taskID: UUID) -> String {
         sharedTemporaryFolder == true ? "Kiki-Transit" : "Kiki-\(taskID.uuidString)"
@@ -117,6 +119,7 @@ struct DownloadItem: Identifiable, Codable {
     var segments: [DownloadSegment]?
     var parallelDisabled: Bool?
     var sharedStorage: Bool?
+    var recoverMissingCopyOnStart: Bool?
     var notice: String?
     var spaceNotice: String?
     var retryNotice: String?
@@ -255,9 +258,12 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var performanceError: String?
     @Published private(set) var diskMedia = DiskMediaMode.auto
     @Published private(set) var networkSettings = NetworkDownloadSettings()
+    @Published private(set) var downloadStorageSettings = DownloadStorageSettings()
+    @Published private(set) var downloadStorageSettingsError: String?
     @Published private(set) var isPreparingToQuit = false
 
     private let stateDirectory: URL
+    private let writeBufferBudget = WriteBufferBudget(megabytes: 0)
     private var storageAvailable = true
     private var transfers: [UUID: Transfer] = [:]
     private var parallelTransfers: [UUID: (token: UUID, transfer: ParallelTransfer)] = [:]
@@ -269,6 +275,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var retryTimers: [UUID: DispatchWorkItem] = [:]
     private var retryCounts: [UUID: Int] = [:]
     private var cloudLinkRefreshes: [UUID: Int] = [:]
+    private var queueDrainScheduled = false
     var retryDelay: TimeInterval = 180
     var rateLimitBaseDelay: TimeInterval = 180
     var downloadSessionConfiguration: () -> URLSessionConfiguration = {
@@ -325,6 +332,7 @@ final class DownloadManager: NSObject, ObservableObject {
         loadPerformance()
         loadDiskMedia()
         loadNetworkSettings()
+        loadDownloadStorageSettings()
     }
 
     func add(_ input: String) -> Bool {
@@ -341,7 +349,7 @@ final class DownloadManager: NSObject, ObservableObject {
             let url = try DownloadUtilities.parseURL(input)
             let id = UUID()
             let item = DownloadItem(id: id, url: url, directory: directory,
-                                    name: DownloadUtilities.safeFilename(url.lastPathComponent))
+                                    name: DownloadUtilities.safeFilename(url.lastPathComponent), status: .queued)
             items.insert(item, at: 0)
             do {
                 try persist()
@@ -350,7 +358,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 throw error
             }
             inputError = nil
-            start(id)
+            drainDownloadQueue()
             return true
         } catch {
             inputError = error.localizedDescription
@@ -405,7 +413,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     }
                 }
                 var item = DownloadItem(id: UUID(), url: url, directory: target,
-                                        name: DownloadUtilities.safeFilename(file.entry.name))
+                                        name: DownloadUtilities.safeFilename(file.entry.name), status: .queued)
                 item.parallelDisabled = true
                 if let reference {
                     var state = CloudShareDownloadState(accountID: accountID, reference: reference,
@@ -431,7 +439,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 throw error
             }
             inputError = nil
-            for item in newItems { startCloudPreparation(item.id) }
+            drainDownloadQueue()
             return true
         } catch {
             inputError = "无法保存任务：\(error.localizedDescription)"
@@ -454,6 +462,14 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    func openDirectory() {
+        guard NSWorkspace.shared.open(directory) else {
+            directoryError = "无法在 Finder 中打开下载目录，请检查目录是否存在及访问权限。"
+            return
+        }
+        directoryError = nil
+    }
+
     func setDirectory(_ url: URL) throws {
         guard url.isFileURL, url.path.hasPrefix("/") else {
             throw CocoaError(.fileWriteInvalidFileName)
@@ -468,6 +484,33 @@ final class DownloadManager: NSObject, ObservableObject {
     private var performanceSettingsURL: URL { stateDirectory.appendingPathComponent("download-performance.json") }
     private var diskMediaSettingsURL: URL { stateDirectory.appendingPathComponent("disk-media.json") }
     private var networkSettingsURL: URL { stateDirectory.appendingPathComponent("network-download-settings.json") }
+    private var downloadStorageSettingsURL: URL { stateDirectory.appendingPathComponent("download-storage-settings.json") }
+
+    func setDownloadStorageSettings(_ value: DownloadStorageSettings) {
+        do {
+            guard value.isValid else { throw DownloadPerformanceError.invalidSettings }
+            try JSONEncoder().encode(value).write(to: downloadStorageSettingsURL, options: .atomic)
+            downloadStorageSettings = value
+            writeBufferBudget.setLimit(megabytes: value.bufferMegabytes)
+            downloadStorageSettingsError = nil
+        } catch {
+            downloadStorageSettingsError = "无法保存存储设置：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadDownloadStorageSettings() {
+        guard FileManager.default.fileExists(atPath: downloadStorageSettingsURL.path) else { return }
+        do {
+            let value = try JSONDecoder().decode(DownloadStorageSettings.self,
+                                                 from: Data(contentsOf: downloadStorageSettingsURL))
+            guard value.isValid else { throw DownloadPerformanceError.invalidSettings }
+            downloadStorageSettings = value
+            writeBufferBudget.setLimit(megabytes: value.bufferMegabytes)
+        } catch {
+            downloadStorageSettings.autoClean = false
+            downloadStorageSettingsError = "无法读取存储设置：\(error.localizedDescription)。已暂停自动清理，请检查设置。"
+        }
+    }
 
     func connectionLimit(for provider: CloudProvider?) -> Int {
         if let provider {
@@ -546,6 +589,7 @@ final class DownloadManager: NSObject, ObservableObject {
             networkSettings = value
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
             performanceError = nil
+            drainDownloadQueue()
         } catch {
             performanceError = "无法保存网络下载设置：\(error.localizedDescription)"
         }
@@ -581,6 +625,11 @@ final class DownloadManager: NSObject, ObservableObject {
     func pause(_ id: UUID) {
         guard let index = index(for: id) else { return }
         cancelPlaybackPriority(id)
+        if items[index].status == .queued {
+            items[index].status = .paused
+            _ = saveOrReport()
+            return
+        }
         if items[index].status == .waitingRetry {
             retryTimers.removeValue(forKey: id)?.cancel()
             retryCounts[id] = nil
@@ -619,7 +668,7 @@ final class DownloadManager: NSObject, ObservableObject {
             enqueueRetry(id, after: deadline.timeIntervalSinceNow)
             return
         }
-        items[index].status = .downloading
+        items[index].status = .queued
         items[index].error = nil
         items[index].retryNotice = nil
         items[index].retryNotBefore = nil
@@ -627,7 +676,7 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].status = .paused
             return
         }
-        if items[index].isCloudTask { startCloudPreparation(id) } else { start(id) }
+        drainDownloadQueue()
     }
 
     @MainActor
@@ -660,7 +709,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     fileID: share.fileID, fileSize: share.fileSize, phase: share.phase
                 )
             }
-            items[index].status = .downloading
+            items[index].status = .queued
             items[index].received = 0
             items[index].expected = 0
             items[index].error = nil
@@ -674,18 +723,14 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].notice = nil
             items[index].spaceNotice = nil
             items[index].retryNotice = nil
+            items[index].recoverMissingCopyOnStart = items[index].cloudDrive == nil
+                && items[index].cloudShare?.reference.cloud == .xunlei
+                && items[index].cloudShare?.phase == .copied ? true : nil
             guard saveOrReport() else {
                 items[index].status = .failed
                 return
             }
-            if items[index].cloudDrive == nil, let share = items[index].cloudShare,
-               share.reference.cloud == .xunlei, share.phase == .copied {
-                startSharePreparation(id, recoverMissingCopy: true)
-            } else if items[index].isCloudTask {
-                startCloudPreparation(id)
-            } else {
-                start(id)
-            }
+            drainDownloadQueue()
         } catch {
             items[index].status = .failed
             items[index].error = "无法清理未完成文件：\(error.localizedDescription)"
@@ -712,7 +757,7 @@ final class DownloadManager: NSObject, ObservableObject {
             retryTimers.removeValue(forKey: id)?.cancel()
             retryCounts[id] = nil
             finishCancellation(id)
-        } else if items[index].status == .paused {
+        } else if items[index].status == .paused || items[index].status == .queued {
             finishCancellation(id)
         }
     }
@@ -804,7 +849,7 @@ final class DownloadManager: NSObject, ObservableObject {
         isPreparingToQuit = true
         terminationError = nil
         terminationCompletion = completion
-        let active = items.filter { $0.status == .downloading || $0.status == .waitingRetry }.map(\.id)
+        let active = items.filter { $0.status == .downloading || $0.status == .waitingRetry || $0.status == .queued }.map(\.id)
         for id in active { pause(id) }
         finishTerminationIfReady()
     }
@@ -836,7 +881,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     items[index].status = .paused
                     items[index].retryNotice = "应用已重新启动，请点击继续以重试。"
                     restoreProgress(at: index)
-                case .downloading, .pausing, .paused:
+                case .queued, .downloading, .pausing, .paused:
                     items[index].status = .paused
                     restoreProgress(at: index)
                 case .cancelling:
@@ -884,10 +929,45 @@ final class DownloadManager: NSObject, ObservableObject {
         do {
             try persist()
             storageError = nil
+            scheduleQueueDrain()
             return true
         } catch {
             storageError = "无法保存任务记录：\(error.localizedDescription)。退出后部分任务可能无法恢复。"
             return false
+        }
+    }
+
+    private func scheduleQueueDrain() {
+        guard !queueDrainScheduled, !isPreparingToQuit,
+              items.contains(where: { $0.status == .queued }) else { return }
+        queueDrainScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.queueDrainScheduled = false
+            self.drainDownloadQueue()
+        }
+    }
+
+    private func drainDownloadQueue() {
+        guard !isPreparingToQuit, storageAvailable else { return }
+        while items.filter({ [.downloading, .pausing, .cancelling, .finishing].contains($0.status) }).count
+                < networkSettings.simultaneousTasks,
+              let index = items.indices.reversed().first(where: { items[$0].status == .queued }) {
+            let id = items[index].id
+            let recoverMissingCopy = items[index].recoverMissingCopyOnStart == true
+            items[index].status = .downloading
+            guard saveOrReport() else {
+                items[index].status = .paused
+                items[index].error = "无法保存任务记录，已停止下载。"
+                return
+            }
+            if recoverMissingCopy {
+                startSharePreparation(id, recoverMissingCopy: true)
+            } else if items[index].isCloudTask {
+                startCloudPreparation(id)
+            } else {
+                start(id)
+            }
         }
     }
 
@@ -972,7 +1052,7 @@ final class DownloadManager: NSObject, ObservableObject {
             enqueueRetry(id, after: deadline.timeIntervalSinceNow)
             return
         }
-        items[index].status = .downloading
+        items[index].status = .queued
         items[index].error = nil
         items[index].retryNotice = nil
         items[index].retryNotBefore = nil
@@ -981,7 +1061,7 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].error = "无法保存任务记录，已停止自动重试。"
             return
         }
-        if items[index].isCloudTask { startCloudPreparation(id) } else { start(id) }
+        drainDownloadQueue()
     }
 
     private func retryExhaustionSuffix(for id: UUID) -> String {
@@ -1004,7 +1084,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
                 continue
             }
-            retryShareCleanup(item.id)
+            if downloadStorageSettings.autoClean && item.cloudShare?.cleanupAutomatically != false {
+                retryShareCleanup(item.id)
+            }
         }
         if changed { _ = saveOrReport() }
     }
@@ -1031,7 +1113,10 @@ final class DownloadManager: NSObject, ObservableObject {
                             && share.temporaryFolderID == state.temporaryFolderID
                             && share.cleanupError == Self.sharedCleanupWaiting
                     }
-                    for item in waiting { self.retryShareCleanup(item.id) }
+                    for item in waiting where self.downloadStorageSettings.autoClean
+                        && item.cloudShare?.cleanupAutomatically != false {
+                        self.retryShareCleanup(item.id)
+                    }
                 }
                 self.finishTerminationIfReady()
             }
@@ -1047,6 +1132,7 @@ final class DownloadManager: NSObject, ObservableObject {
                         guard let share = item.cloudShare else { return false }
                         if share.copiedFileID == copiedID {
                             return removeCancelledRecord || item.status != .completed
+                                || share.cleanupAutomatically == false
                         }
                         return [.transferRequested, .transferring].contains(share.phase)
                     }
@@ -1674,13 +1760,6 @@ final class DownloadManager: NSObject, ObservableObject {
     private func start(_ id: UUID, skipProbe: Bool = false, cloudCookies: CloudCookieJar? = nil,
                        usedAlternateLink: Bool = false, requestURL: URL? = nil, usedCachedLink: Bool = false) {
         guard let index = index(for: id) else { return }
-        let activeCount = items.filter { $0.status == .downloading }.count
-        if activeCount >= networkSettings.simultaneousTasks {
-            items[index].status = .paused
-            items[index].notice = "同时下载任务数已达上限，请继续其他任务后再恢复。"
-            _ = saveOrReport()
-            return
-        }
         do {
             if items[index].parallelDisabled == true, items[index].sharedStorage == true {
                 try removePartial(items[index].partialURL)
@@ -1777,6 +1856,7 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].segments = nil
             items[index].parallelDisabled = nil
             items[index].sharedStorage = nil
+            items[index].recoverMissingCopyOnStart = nil
             items[index].notice = nil
             items[index].spaceNotice = nil
             items[index].retryNotice = nil
@@ -1915,6 +1995,8 @@ final class DownloadManager: NSObject, ObservableObject {
                                         configuration: item.isCloudTask ? shareSessionConfiguration() : downloadSessionConfiguration(),
                                         cloudCookies: cloudCookies, requestURL: requestURL, usedCachedLink: usedCachedLink,
                                         usedAlternateLink: usedAlternateLink, connectionLimit: limit,
+                                        bufferBudget: writeBufferBudget,
+                                        bufferMegabytes: downloadStorageSettings.bufferMegabytes,
                                         progress: { [weak self] received in
             guard let self, self.parallelTransfers[id]?.token == token,
                   let index = self.index(for: id) else { return }
@@ -2550,11 +2632,15 @@ extension DownloadManager: URLSessionDataDelegate {
                 let destination = items[index].directory.appendingPathComponent(filename)
                 items[index].status = .finishing
                 items[index].destination = destination
+                if items[index].cloudShare?.copiedFileID != nil {
+                    items[index].cloudShare?.cleanupAutomatically = downloadStorageSettings.autoClean
+                }
                 try persist()
                 do {
                     try FileManager.default.moveItem(at: items[index].partialURL, to: destination)
                     items[index].name = destination.lastPathComponent
                     items[index].status = .completed
+                    items[index].recoverMissingCopyOnStart = nil
                     retryCounts[id] = nil
                     cloudLinkRefreshes[id] = nil
                     items[index].error = nil
@@ -2567,7 +2653,8 @@ extension DownloadManager: URLSessionDataDelegate {
                     } catch {
                         items[index].error = "下载完成，但无法清理分片：\(error.localizedDescription)"
                     }
-                    if saveOrReport(), items[index].cloudShare?.copiedFileID != nil {
+                    if saveOrReport(), items[index].cloudShare?.copiedFileID != nil,
+                       items[index].cloudShare?.cleanupAutomatically != false {
                         retryShareCleanup(id)
                     }
                     return

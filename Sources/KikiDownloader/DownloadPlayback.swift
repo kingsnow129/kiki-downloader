@@ -35,7 +35,7 @@ enum DownloadPlaybackRanges {
     static func canPlay(_ item: DownloadItem) -> Bool {
         supportedExtensions.contains(URL(fileURLWithPath: item.name).pathExtension.lowercased())
             && item.expected > 0
-            && [.downloading, .waitingRetry, .pausing, .paused, .finishing].contains(item.status)
+            && [.queued, .downloading, .waitingRetry, .pausing, .paused, .finishing].contains(item.status)
     }
 
     static func read(for item: DownloadItem, at offset: Int64, maximum: Int) throws -> PlaybackRead? {
@@ -62,7 +62,7 @@ enum DownloadPlaybackRanges {
             }
             return [PlaybackRegion(start: 0, end: size, url: url, fileOffset: 0)]
         }
-        guard [.downloading, .waitingRetry, .pausing, .paused, .finishing].contains(item.status) else {
+        guard [.queued, .downloading, .waitingRetry, .pausing, .paused, .finishing].contains(item.status) else {
             throw DownloadPlaybackError.unavailable
         }
         if let segments = item.segments {

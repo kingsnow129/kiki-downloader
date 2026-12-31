@@ -32,6 +32,15 @@ struct DownloadPerformance: Codable, Equatable {
         if let directConnections, !(1...tier.ceiling).contains(directConnections) { return false }
         return providerConnections?.values.allSatisfy { (1...tier.ceiling).contains($0) } ?? true
     }
+
+    func selecting(_ tier: DownloadPerformanceTier) -> DownloadPerformance {
+        var result = self
+        result.tier = tier
+        result.connections = min(connections, tier.ceiling)
+        result.directConnections = directConnections.map { min($0, tier.ceiling) }
+        result.providerConnections = providerConnections?.mapValues { min($0, tier.ceiling) }
+        return result
+    }
 }
 
 enum DiskMediaMode: String, Codable, CaseIterable, Identifiable {
@@ -52,13 +61,18 @@ struct NetworkDownloadSettings: Codable, Equatable {
     var hddConnectionLimit: Int = 32
     var maxTotalSpeedBytesPerSecond: Int64 = 0
     var followSystemProxy: Bool = true
-    var linkPoolEnabled: Bool = true
-
     var isValid: Bool {
         (1...10).contains(simultaneousTasks)
         && (8...1024).contains(hddConnectionLimit)
         && maxTotalSpeedBytesPerSecond >= 0
     }
+}
+
+struct DownloadStorageSettings: Codable, Equatable {
+    var bufferMegabytes = 0
+    var autoClean = true
+
+    var isValid: Bool { [0, 64, 128, 256, 512].contains(bufferMegabytes) }
 }
 
 enum DownloadPerformanceError: LocalizedError {
