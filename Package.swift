@@ -16,7 +16,7 @@ let package = Package(
         .executableTarget(name: "KikiDownloader", dependencies: [
             "KikiCore",
             .product(name: "secp256k1", package: "swift-secp256k1")
-        ]),
+        ], resources: [.copy("ProviderIcons")]),
         .executableTarget(name: "KikiBrowserHost", dependencies: ["KikiCore"]),
         .testTarget(name: "KikiCoreTests", dependencies: ["KikiCore", "KikiDownloader"])
     ]

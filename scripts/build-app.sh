@@ -21,6 +21,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 bin="$(swift build -c release --show-bin-path)"
 cp "$bin/KikiDownloader" "$app/Contents/MacOS/KikiDownloader"
 cp "$bin/KikiBrowserHost" "$app/Contents/MacOS/KikiBrowserHost"
+if [[ -d "$bin/KikiDownloader_KikiDownloader.bundle" ]]; then
+    cp -R "$bin/KikiDownloader_KikiDownloader.bundle" "$app/Contents/Resources/"
+fi
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 licenses="$app/Contents/Resources/Licenses"

@@ -103,7 +103,7 @@ struct DownloadTasksView: View {
         let visible = manager.items.filter { state.filter.matches($0.status) }
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
-                PageHeading(title: "任务", subtitle: "右键管理任务，按住 ⌘ 或 Shift 可多选。")
+                PageHeading(title: "任务", subtitle: "右键管理任务，按住 ⌘ 或 Shift 可多选。 · 文件需下载部分才可播放")
                 HStack {
                     ForEach(DownloadTaskFilter.allCases, id: \.self) { tab in
                         Button {
@@ -124,6 +124,10 @@ struct DownloadTasksView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    Spacer()
+                    Text("共 \(visible.count) 条")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 toolbar
             }
@@ -145,6 +149,7 @@ struct DownloadTasksView: View {
             } else {
                 taskList(visible)
             }
+            bottomStatusBar
         }
         .task(id: manager.items.contains { $0.status == .downloading }) {
             state.speeds = DownloadSpeedSamples()
@@ -159,6 +164,47 @@ struct DownloadTasksView: View {
         .sheet(item: $state.playback) { selection in
             DownloadPlaybackView(manager: manager, id: selection.id)
         }
+    }
+
+    private var bottomStatusBar: some View {
+        let active = manager.items.filter {
+            $0.status == .downloading || $0.status == .waitingRetry
+        }
+        let speed = active.reduce(Int64(0)) { $0 + (state.speeds.rates[$1.id] ?? 0) }
+        let downloaded = manager.items.reduce(Int64(0)) { $0 + max(0, $1.received) }
+        let total = manager.items.reduce(Int64(0)) { $0 + max(0, $1.expected) }
+        let progress = total > 0 ? Double(downloaded) / Double(total) : 0
+        let percent = total > 0 ? progress * 100 : 0
+
+        return VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(active.isEmpty ? Color.secondary : Color.green)
+                    .frame(width: 8, height: 8)
+                Text(active.isEmpty ? "空闲" : "正在下载 \(active.count) 个任务")
+                    .font(.caption.weight(.semibold))
+                Divider().frame(height: 16)
+                Text(ByteCountFormatter.string(fromByteCount: speed, countStyle: .file) + "/s")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .frame(minWidth: 86)
+                Divider().frame(height: 16)
+                Text(total > 0
+                     ? "\(ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))"
+                     : "—")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                ProgressView(value: progress)
+                    .frame(maxWidth: .infinity)
+                    .tint(.accentColor)
+                Text(percent.formatted(.number.precision(.fractionLength(1))) + "%")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .frame(width: 44)
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 52)
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
     }
 
     private var toolbar: some View {
@@ -198,7 +244,7 @@ struct DownloadTasksView: View {
     private func taskList(_ visible: [DownloadItem]) -> some View {
         let groups = Dictionary(grouping: visible, by: TaskFolder.init)
         let providers = Dictionary(grouping: groups.keys, by: \.provider)
-        return List(selection: $state.selection) {
+        return List {
             ForEach(providers.keys.sorted(), id: \.self) { provider in
                 let folders = (providers[provider] ?? []).sorted {
                     ($0.source, $0.directory.path) < ($1.source, $1.directory.path)
@@ -208,10 +254,20 @@ struct DownloadTasksView: View {
                         let items = groups[folder] ?? []
                         DisclosureGroup(isExpanded: expanded(folder, in: $state.collapsedFolders)) {
                             ForEach(items) { item in
-                                DownloadRow(item: item, manager: manager, speed: state.speeds.rates[item.id]) {
+                                DownloadRow(item: item, selected: state.selection.contains(item.id),
+                                            manager: manager, speed: state.speeds.rates[item.id]) {
                                     open(item.destination)
                                 }
-                                .tag(item.id)
+                                .onTapGesture {
+                                    selectTask(item.id, visible: visible)
+                                }
+                                .contextMenu {
+                                    let ids = state.selection.contains(item.id) ? state.selection : [item.id]
+                                    actions(for: visible.filter { ids.contains($0.id) })
+                                }
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
+                                .listRowSeparator(.hidden)
                             }
                         } label: {
                             Text("\(folder.source) · \(folder.directory.lastPathComponent) · \(items.count) 个文件")
@@ -230,9 +286,30 @@ struct DownloadTasksView: View {
             }
         }
         .listStyle(.plain)
+        .listRowBackground(Color.clear)
         .scrollContentBackground(.hidden)
-        .contextMenu(forSelectionType: UUID.self) { ids in
-            actions(for: visible.filter { ids.contains($0.id) })
+    }
+
+    private func selectTask(_ id: UUID, visible: [DownloadItem]) {
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.command) {
+            if state.selection.contains(id) {
+                state.selection.remove(id)
+            } else {
+                state.selection.insert(id)
+            }
+        } else if modifiers.contains(.shift) {
+            let anchor = state.selection.first ?? id
+            let visibleIDs = visible.map(\.id)
+            guard let anchorIndex = visibleIDs.firstIndex(of: anchor),
+                  let targetIndex = visibleIDs.firstIndex(of: id) else {
+                state.selection.insert(id)
+                return
+            }
+            let range = min(anchorIndex, targetIndex)...max(anchorIndex, targetIndex)
+            state.selection.formUnion(range.map { visibleIDs[$0] })
+        } else {
+            state.selection = [id]
         }
     }
 

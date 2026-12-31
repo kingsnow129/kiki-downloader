@@ -9,6 +9,145 @@ private enum DownloadTab: Hashable {
     case direct, share, drive
 }
 
+private struct AppToast: Identifiable, Equatable {
+    let id = UUID()
+    let message: String
+}
+
+private struct AppDialog: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let confirmTitle: String
+    let cancelTitle: String
+    let destructive: Bool
+    let onConfirm: () -> Void
+}
+
+private struct AppTip {
+    let icon: String
+    let title: String
+    let message: String
+}
+
+@MainActor
+private final class AppTipCarouselState: ObservableObject {
+    @Published var index = 0
+}
+
+private struct AppTipCarousel: View {
+    private let tips = [
+        AppTip(icon: "link", title: "小贴士", message: "粘贴分享链接后可直接解析并切换目录。"),
+        AppTip(icon: "pause.circle", title: "小贴士", message: "任务暂停后继续可保留已下载进度。"),
+        AppTip(icon: "line.3.horizontal", title: "小贴士", message: "按住 ⌘ 或 Shift 可批量管理任务。"),
+        AppTip(icon: "play.rectangle", title: "小贴士", message: "支持在下载任务中打开播放器边下边播。"),
+        AppTip(icon: "lock.shield", title: "小贴士", message: "网盘凭证保存在本机钥匙串，不会上传。")
+    ]
+
+    @StateObject private var state = AppTipCarouselState()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label(tips[state.index].title, systemImage: tips[state.index].icon)
+                    .font(.caption.weight(.medium))
+                Spacer()
+                HStack(spacing: 2) {
+                    Button {
+                        state.index = (state.index - 1 + tips.count) % tips.count
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    Button {
+                        state.index = (state.index + 1) % tips.count
+                    } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+            Text(tips[state.index].message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34, alignment: .topLeading)
+                .lineLimit(2)
+                .truncationMode(.tail)
+            HStack(spacing: 4) {
+                ForEach(tips.indices, id: \.self) { position in
+                    Circle()
+                        .fill(position == state.index ? Color.accentColor : Color.secondary.opacity(0.35))
+                        .frame(width: position == state.index ? 5 : 4, height: position == state.index ? 5 : 4)
+                }
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(height: 96)
+        .task(id: state.index) {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled else { return }
+            state.index = (state.index + 1) % tips.count
+        }
+    }
+}
+
+@MainActor
+private final class ShareLinkClearButtonState: ObservableObject {
+    @Published var hovering = false
+}
+
+private struct ShareLinkClearButton: View {
+    let action: () -> Void
+    @StateObject private var state = ShareLinkClearButtonState()
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(state.hovering ? Color.secondary.opacity(0.16) : Color.clear)
+            Image(systemName: "xmark")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
+        }
+        .frame(width: 22, height: 22)
+        .contentShape(Circle())
+        .highPriorityGesture(TapGesture().onEnded(action))
+        .onHover { hovering in
+            state.hovering = hovering
+        }
+    }
+}
+
+private struct AppDialogView: View {
+    let dialog: AppDialog
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label(dialog.title, systemImage: dialog.destructive ? "exclamationmark.triangle" : "questionmark.circle")
+                .font(.headline)
+            Text(dialog.message)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(dialog.cancelTitle) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(dialog.confirmTitle) {
+                    dismiss()
+                    dialog.onConfirm()
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .tint(dialog.destructive ? .red : .accentColor)
+            }
+        }
+        .padding(20)
+        .frame(width: 430)
+    }
+}
+
 private enum ShareLibraryPanel: String, Identifiable {
     case favorites, history
     var id: String { rawValue }
@@ -47,7 +186,12 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 private final class SidebarState: ObservableObject {
     @Published var selection: SidebarSection? = .downloads
     @Published var downloadTab: DownloadTab = .direct
-    @Published var confirmOverload = false
+    @Published var dialog: AppDialog?
+    @Published var toast: AppToast?
+
+    func showToast(_ message: String) {
+        toast = AppToast(message: message)
+    }
 }
 
 @MainActor
@@ -67,7 +211,6 @@ private final class CloudShareViewState: ObservableObject {
     @Published var shareLoading = false
     @Published var libraryPanel: ShareLibraryPanel?
     @Published var libraryError: String?
-    @Published var confirmClearLibrary = false
     var shareClient: (any CloudShareService)?
     var shareRequest: Task<Void, Never>?
     var shareRequestID = UUID()
@@ -103,27 +246,31 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $sidebar.selection) {
-                Section("Kiki 下载器") {
-                    Label("下载", systemImage: "arrow.down.circle")
-                        .tag(SidebarSection.downloads)
-                    HStack {
-                        Label("任务", systemImage: "list.bullet.rectangle")
-                        Spacer()
-                        if !manager.items.isEmpty {
-                            Text("\(manager.items.count)").foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                List(selection: $sidebar.selection) {
+                    Section("Kiki 下载器") {
+                        Label("下载", systemImage: "arrow.down.circle")
+                            .tag(SidebarSection.downloads)
+                        HStack {
+                            Label("任务", systemImage: "list.bullet.rectangle")
+                            Spacer()
+                            if !manager.items.isEmpty {
+                                Text("\(manager.items.count)").foregroundStyle(.secondary)
+                            }
                         }
+                        .tag(SidebarSection.tasks)
+                        Label("账号", systemImage: "person.crop.circle")
+                            .tag(SidebarSection.accounts)
+                        Label("日志", systemImage: "doc.text.magnifyingglass")
+                            .tag(SidebarSection.diagnostics)
+                        Label("设置", systemImage: "gearshape")
+                            .tag(SidebarSection.settings)
                     }
-                    .tag(SidebarSection.tasks)
-                    Label("账号", systemImage: "person.crop.circle")
-                        .tag(SidebarSection.accounts)
-                    Label("日志", systemImage: "doc.text.magnifyingglass")
-                        .tag(SidebarSection.diagnostics)
-                    Label("设置", systemImage: "gearshape")
-                        .tag(SidebarSection.settings)
                 }
+                .listStyle(.sidebar)
+                Divider()
+                AppTipCarousel()
             }
-            .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 160, ideal: 190, max: 240)
         } detail: {
             VStack(spacing: 0) {
@@ -170,6 +317,46 @@ struct ContentView: View {
             .background(SidebarMaterial())
             .navigationTitle(pageTitle)
             .toolbarBackground(.hidden, for: .windowToolbar)
+            .overlay(alignment: .top) {
+                if let toast = sidebar.toast {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(toast.message)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Button {
+                            sidebar.toast = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: 520)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                    }
+                    .padding(.top, 10)
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .task(id: sidebar.toast?.id) {
+                guard sidebar.toast != nil else { return }
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    sidebar.toast = nil
+                }
+            }
         }
         .disabled(manager.isPreparingToQuit)
         .onChange(of: cloudAccounts.revision) { _ in
@@ -218,20 +405,23 @@ struct ContentView: View {
         .sheet(item: $share.libraryPanel) { panel in
             shareLibrarySheet(panel)
         }
+        .sheet(item: $sidebar.dialog) { dialog in
+            AppDialogView(dialog: dialog) {
+                sidebar.dialog = nil
+            }
+        }
     }
 
     private var downloadsPage: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            PageHeading(title: "下载", subtitle: "添加文件直链、解析分享或浏览我的网盘。")
+        VStack(alignment: .leading, spacing: 16) {
+            PageHeading(title: "下载", subtitle: "粘贴分享链接解析，或先登录后在「我的网盘」里选择文件")
 
-            Picker("下载类型", selection: $sidebar.downloadTab) {
-                Text("普通下载").tag(DownloadTab.direct)
-                Text("分享链接").tag(DownloadTab.share)
-                Text("我的网盘").tag(DownloadTab.drive)
+            HStack(spacing: 18) {
+                downloadTabButton("普通下载", tab: .direct)
+                downloadTabButton("分享链接", tab: .share)
+                downloadTabButton("我的网盘", tab: .drive)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
+            .frame(height: 34)
 
             switch sidebar.downloadTab {
             case .direct:
@@ -252,6 +442,26 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func downloadTabButton(_ title: String, tab: DownloadTab) -> some View {
+        Button {
+            sidebar.downloadTab = tab
+        } label: {
+            Text(title)
+                .font(.callout.weight(sidebar.downloadTab == tab ? .semibold : .regular))
+                .foregroundStyle(sidebar.downloadTab == tab ? Color.primary : Color.secondary)
+                .padding(.horizontal, 2)
+                .padding(.vertical, 8)
+                .overlay(alignment: .bottom) {
+                    if sidebar.downloadTab == tab {
+                        Rectangle()
+                            .fill(Color.primary)
+                            .frame(height: 2)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
     private var directDownloadCard: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 14) {
@@ -259,15 +469,14 @@ struct ContentView: View {
                     .font(.headline)
                 HStack(spacing: 10) {
                     TextField("粘贴 HTTP 或 HTTPS 文件直链", text: $manager.input)
-                        .textFieldStyle(.roundedBorder)
+                        .downloadField()
                         .onSubmit(addDownload)
                     Button(action: addDownload) {
                         Label("开始下载", systemImage: "arrow.down")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(DownloadPrimaryButtonStyle(height: 42))
                     .keyboardShortcut(.return, modifiers: .command)
                 }
-                .controlSize(.large)
                 if let error = manager.inputError {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.caption)
@@ -292,28 +501,43 @@ struct ContentView: View {
                 .textSelection(.enabled)
             Spacer(minLength: 8)
             Button("更改…") { manager.chooseDirectory() }
+                .buttonStyle(DownloadSecondaryButtonStyle(height: 24))
         }
         .font(.caption)
     }
 
     private var shareCard: some View {
         SurfaceCard {
-            VStack(alignment: .leading, spacing: 14) {
-                Label("网盘分享链接", systemImage: "link")
-                    .font(.headline)
-                Text("自动识别网盘；未登录时尝试浏览，下载时使用对应网盘账号。百度分享暂仅支持浏览。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    TextField("粘贴网盘分享链接", text: $share.shareInput)
-                        .textFieldStyle(.roundedBorder)
-                    TextField("提取码（如有）", text: $share.sharePasscode)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 140)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 14) {
+                    TextField("粘贴分享链接", text: $share.shareInput)
+                        .downloadField(trailingInset: !share.shareInput.isEmpty ? 20 : 0)
+                        .overlay(alignment: .trailing) {
+                            if !share.shareInput.isEmpty {
+                                ShareLinkClearButton {
+                                    cancelShareRequest()
+                                    share.shareInput = ""
+                                    share.sharePasscode = ""
+                                    share.shareReference = nil
+                                    share.shareToken = nil
+                                    share.shareAccountID = nil
+                                    share.shareClient = nil
+                                    share.sharePath = []
+                                    share.shareEntries = []
+                                    share.selectedEntries = []
+                                    share.filter = ""
+                                    share.shareError = nil
+                                    share.shareNotice = nil
+                                }
+                                .padding(.trailing, 6)
+                                .help("清空分享链接")
+                            }
+                        }
+                    TextField("提取码", text: $share.sharePasscode)
+                        .downloadField(width: 130)
                     Button("解析") { parseShare() }
                         .disabled(share.shareLoading)
-                    Button("收藏链接") { favoriteShareLink() }
-                        .disabled(share.shareLoading || share.shareInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .buttonStyle(DownloadPrimaryButtonStyle(height: 42, minWidth: 76))
                 }
                 if let error = share.shareError {
                     HStack {
@@ -351,8 +575,6 @@ struct ContentView: View {
                         Text("正在处理…").font(.caption).foregroundStyle(.secondary)
                         ProgressView().controlSize(.small)
                     }
-                    Button("收藏") { share.libraryError = nil; share.libraryPanel = .favorites }
-                    Button("解析历史") { share.libraryError = nil; share.libraryPanel = .history }
                 }
                 HStack(spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -373,13 +595,18 @@ struct ContentView: View {
                         .font(.caption)
                     }
                     TextField("搜索当前目录", text: $share.filter)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 150)
+                        .downloadField(width: 150, height: 32)
                         .disabled(share.shareReference == nil || share.shareLoading)
+                    Button("收藏") { share.libraryError = nil; share.libraryPanel = .favorites }
+                        .buttonStyle(DownloadSecondaryButtonStyle())
+                    Button("解析历史") { share.libraryError = nil; share.libraryPanel = .history }
+                        .buttonStyle(DownloadSecondaryButtonStyle())
                     Button("上级") { loadShareDirectory(Array(share.sharePath.dropLast())) }
                         .disabled(share.sharePath.count <= 1 || share.shareLoading)
+                        .buttonStyle(DownloadSecondaryButtonStyle())
                     Button("刷新") { loadShareDirectory(share.sharePath, resetFilter: false) }
                         .disabled(share.shareReference == nil || share.shareLoading)
+                        .buttonStyle(DownloadSecondaryButtonStyle())
                 }
                 if share.shareReference != nil {
                     shareSelectAllButton
@@ -424,8 +651,10 @@ struct ContentView: View {
                         if share.shareReference?.cloud != .baidu {
                             Button("下载选中") { downloadShares(share.selectedEntries) }
                                 .disabled(share.selectedEntries.isEmpty || share.shareLoading)
+                                .buttonStyle(DownloadPrimaryButtonStyle())
                             Button("下载全部") { downloadShares(nil) }
                                 .disabled(share.shareEntries.isEmpty || share.shareLoading)
+                                .buttonStyle(DownloadSecondaryButtonStyle())
                         }
                     }
                 }
@@ -455,6 +684,39 @@ struct ContentView: View {
                         ProgressView().controlSize(.small)
                     }
                     Button("账号") { sidebar.selection = .accounts }
+                        .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(CloudProvider.allCases, id: \.self) { provider in
+                            let selectedAccount = cloudAccounts.account(for: provider)
+                            let selected = cloudAccounts.accounts.first(where: { $0.id == drive.accountID })?.cloud == provider
+                            Button {
+                                if let account = selectedAccount {
+                                    selectAccount(account.id)
+                                    loadDriveDirectory([CloudShareDirectory(id: "0", name: "我的网盘")])
+                                } else {
+                                    sidebar.selection = .accounts
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    providerIcon(provider)
+                                    Text(provider.title)
+                                }
+                                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 7)
+                                .background(selected ? Color.accentColor.opacity(0.10) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(alignment: .bottom) {
+                                    if selected {
+                                        Rectangle().fill(Color.primary).frame(height: 2)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
                 if let error = drive.error {
                     Label(error, systemImage: "exclamationmark.circle")
@@ -479,16 +741,17 @@ struct ContentView: View {
                         .font(.caption)
                     }
                     TextField("搜索当前目录", text: $drive.filter)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 150)
+                        .downloadField(width: 150, height: 32)
                         .disabled(drive.accountID == nil || drive.loading)
                     Button("上级") { loadDriveDirectory(Array(drive.path.dropLast())) }
                         .disabled(drive.path.count <= 1 || drive.loading)
+                        .buttonStyle(DownloadSecondaryButtonStyle())
                     Button("刷新") {
                         loadDriveDirectory(drive.path.isEmpty
                             ? [CloudShareDirectory(id: "0", name: "我的网盘")] : drive.path, resetFilter: false)
                     }
                     .disabled(drive.loading)
+                    .buttonStyle(DownloadSecondaryButtonStyle())
                 }
                 if drive.accountID != nil {
                     let visible = Set(drive.filteredEntries.map(\.id))
@@ -524,8 +787,10 @@ struct ContentView: View {
                         } else {
                             Button("下载选中") { downloadDriveFiles(drive.selection) }
                                 .disabled(drive.selection.isEmpty || drive.loading)
+                                .buttonStyle(DownloadPrimaryButtonStyle())
                             Button("下载全部") { downloadDriveFiles(nil) }
                                 .disabled(drive.entries.isEmpty || drive.loading)
+                                .buttonStyle(DownloadSecondaryButtonStyle())
                         }
                     }
                 }
@@ -649,6 +914,7 @@ struct ContentView: View {
             try shareLibrary.favorite(reference, name: name, path: [.root], target: nil)
             share.shareError = nil
             share.shareNotice = "已收藏分享链接。"
+            sidebar.showToast("分享链接已收藏")
         } catch {
             share.shareNotice = nil
             share.shareError = "无法收藏链接：\(error.localizedDescription)"
@@ -727,23 +993,29 @@ struct ContentView: View {
             }
             HStack {
                 Spacer()
-                Button("清空\(panel.title)") { share.confirmClearLibrary = true }
+                Button("清空\(panel.title)") {
+                    sidebar.dialog = AppDialog(
+                        title: "清空\(panel.title)",
+                        message: "确定清空\(panel.title)中的全部记录？此操作不会删除已下载的文件。",
+                        confirmTitle: "清空",
+                        cancelTitle: "取消",
+                        destructive: true
+                    ) {
+                        do {
+                            if panel == .favorites { try shareLibrary.clearFavorites() }
+                            else { try shareLibrary.clearHistory() }
+                            share.libraryError = nil
+                            sidebar.showToast("\(panel.title)已清空")
+                        } catch {
+                            share.libraryError = "清空失败：\(error.localizedDescription)"
+                        }
+                    }
+                }
                     .disabled(records.isEmpty)
             }
         }
         .padding(20)
         .frame(width: 520, height: 420)
-        .confirmationDialog("确定清空\(panel.title)？", isPresented: $share.confirmClearLibrary) {
-            Button("清空", role: .destructive) {
-                do {
-                    if panel == .favorites { try shareLibrary.clearFavorites() }
-                    else { try shareLibrary.clearHistory() }
-                    share.libraryError = nil
-                } catch {
-                    share.libraryError = "清空失败：\(error.localizedDescription)"
-                }
-            }
-        }
     }
 
     private func downloadShares(_ selection: Set<String>?) {
@@ -834,6 +1106,7 @@ struct ContentView: View {
                     share.shareClient = client
                     share.sharePath = [.root]
                     share.shareEntries = entries
+                    sidebar.showToast("\(reference.cloud.title)分享解析成功")
                     do {
                         let name = entries.first(where: \.isDirectory)?.name ?? "（根目录）· \(entries.count) 个文件"
                         try shareLibrary.record(reference, name: name)
@@ -940,7 +1213,17 @@ struct ContentView: View {
                                 get: { manager.performance.tier },
                                 set: { tier in
                                     if tier == .overload && manager.performance.tier != .overload {
-                                        sidebar.confirmOverload = true
+                                        sidebar.dialog = AppDialog(
+                                            title: "启用超载模式",
+                                            message: "超载模式允许单文件最多 2048 路连接。高并发可能触发网盘限流、临时封禁或降低磁盘性能。",
+                                            confirmTitle: "启用",
+                                            cancelTitle: "取消",
+                                            destructive: true
+                                        ) {
+                                            var value = manager.performance
+                                            value.tier = .overload
+                                            manager.setPerformance(value)
+                                        }
                                     } else {
                                         var value = manager.performance
                                         value.tier = tier
@@ -1011,16 +1294,6 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollContentBackground(.hidden)
-        .alert("启用超载模式？", isPresented: $sidebar.confirmOverload) {
-            Button("取消", role: .cancel) {}
-            Button("启用") {
-                var value = manager.performance
-                value.tier = .overload
-                manager.setPerformance(value)
-            }
-        } message: {
-            Text("超载模式允许单文件最多 2048 路连接。高并发可能触发网盘限流、临时封禁或降低磁盘性能。")
-        }
     }
 
     private var accountsPage: some View {
@@ -1147,6 +1420,44 @@ struct ContentView: View {
         catch { cloudAccounts.error = error.localizedDescription }
     }
 
+    @ViewBuilder
+    private func providerIcon(_ provider: CloudProvider) -> some View {
+        if let url = Bundle.module.url(forResource: providerIconName(provider),
+                                       withExtension: "png",
+                                       subdirectory: "ProviderIcons"),
+           let image = NSImage(contentsOf: url) {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 16, height: 16)
+        } else {
+            Image(systemName: cloudProviderFallbackIcon(provider))
+                .font(.caption)
+        }
+    }
+
+    private func providerIconName(_ provider: CloudProvider) -> String {
+        switch provider {
+        case .quark: return "quark"
+        case .uc: return "uc"
+        case .aliyun: return "aliyun"
+        case .xunlei: return "xunlei"
+        case .pikpak: return "pikpak"
+        case .tianyi: return "tianyi"
+        case .pan115: return "pan115"
+        case .baidu: return "baidu"
+        case .mobile: return "mobile"
+        }
+    }
+
+    private func cloudProviderFallbackIcon(_ provider: CloudProvider) -> String {
+        switch provider {
+        case .baidu: return "pawprint"
+        case .mobile: return "iphone"
+        default: return "cloud"
+        }
+    }
+
     private func errorBanner(_ message: String) -> some View {
         Label(message, systemImage: "exclamationmark.triangle")
             .font(.caption)
@@ -1158,7 +1469,10 @@ struct ContentView: View {
     }
 
     private func addDownload() {
-        if manager.add(manager.input) { manager.input = "" }
+        if manager.add(manager.input) {
+            sidebar.showToast("下载任务已添加")
+            manager.input = ""
+        }
     }
 }
 
@@ -1329,8 +1643,76 @@ private struct SurfaceCard<Content: View>: View {
     }
 }
 
+private struct DownloadFieldModifier: ViewModifier {
+    let width: CGFloat?
+    let height: CGFloat
+    let trailingInset: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .padding(.leading, 12)
+            .padding(.trailing, 12 + trailingInset)
+            .frame(width: width, height: height)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+            }
+    }
+}
+
+private extension View {
+    func downloadField(width: CGFloat? = nil, height: CGFloat = 42, trailingInset: CGFloat = 0) -> some View {
+        modifier(DownloadFieldModifier(width: width, height: height, trailingInset: trailingInset))
+    }
+}
+
+private struct DownloadPrimaryButtonStyle: ButtonStyle {
+    var height: CGFloat = 32
+    var minWidth: CGFloat? = nil
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 14)
+            .frame(minWidth: minWidth)
+            .frame(height: height)
+            .foregroundStyle(.white)
+            .background(
+                Color.accentColor.opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.45),
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+private struct DownloadSecondaryButtonStyle: ButtonStyle {
+    var height: CGFloat = 32
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 12)
+            .frame(height: height)
+            .foregroundStyle(isEnabled ? Color.primary : Color.secondary)
+            .background(
+                Color(nsColor: .controlBackgroundColor)
+                    .opacity(configuration.isPressed ? 0.7 : 1),
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+            .opacity(isEnabled ? 1 : 0.55)
+    }
+}
+
 struct DownloadRow: View {
     let item: DownloadItem
+    let selected: Bool
     @ObservedObject var manager: DownloadManager
     let speed: Int64?
     let openFile: () -> Void
@@ -1341,6 +1723,7 @@ struct DownloadRow: View {
                 Image(systemName: item.status == .completed ? "checkmark.circle.fill" : "doc")
                     .foregroundStyle(statusColor)
                 Text(item.name).fontWeight(.medium).lineLimit(1)
+                    .foregroundStyle(Color(nsColor: .labelColor))
                     .truncationMode(.middle).help(item.name)
                 Spacer()
                 if item.status == .downloading, let speed {
@@ -1442,7 +1825,13 @@ struct DownloadRow: View {
         }
         .padding(12)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor).opacity(0.5)))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(selected ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.5),
+                        lineWidth: selected ? 2 : 1)
+        }
+        .shadow(color: selected ? Color.accentColor.opacity(0.18) : .clear,
+                radius: selected ? 3 : 0, y: selected ? 1 : 0)
         .padding(.vertical, 3)
     }
 
