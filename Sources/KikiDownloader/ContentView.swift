@@ -2116,7 +2116,7 @@ struct ContentView: View {
                     .pickerStyle(.segmented)
                     Text("MB").font(.caption).foregroundStyle(.secondary)
                 }
-                Text("共写分片的内存预算；自动为 128 MB，写入批量按磁盘类型选择。新任务使用新的写入批量。")
+                Text("共写分片的总内存预算，按同时下载任务数分配；自动为 128 MB。单连接和独立分片不使用此缓存。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

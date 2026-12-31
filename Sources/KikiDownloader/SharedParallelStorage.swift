@@ -23,15 +23,18 @@ private struct PendingWrite {
 final class WriteBufferBudget {
     private let lock = NSLock()
     private var limit: Int
+    private var plannedTasks: Int
     private var reserved = 0
 
     init(megabytes: Int) {
         limit = (megabytes == 0 ? 128 : megabytes) * 1024 * 1024
+        plannedTasks = 3
     }
 
-    init(bytes: Int) {
-        precondition(bytes > 0)
+    init(bytes: Int, plannedTasks: Int = 1) {
+        precondition(bytes > 0 && plannedTasks > 0)
         limit = bytes
+        self.plannedTasks = plannedTasks
     }
 
     func setLimit(megabytes: Int) {
@@ -40,10 +43,20 @@ final class WriteBufferBudget {
         limit = (megabytes == 0 ? 128 : megabytes) * 1024 * 1024
     }
 
-    func reserve(_ count: Int) -> Bool {
+    func setPlannedTasks(_ count: Int) {
+        precondition(count > 0)
         lock.lock()
         defer { lock.unlock() }
-        guard count <= limit - min(reserved, limit) else { return false }
+        plannedTasks = count
+    }
+
+    func reserve(_ count: Int, owned: Int, taskMaximum: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        precondition(count >= 0 && owned >= 0 && owned <= reserved && taskMaximum > 0)
+        let taskLimit = min(taskMaximum, max(1, limit / plannedTasks))
+        guard count <= limit - min(reserved, limit),
+              count <= taskLimit - min(owned, taskLimit) else { return false }
         reserved += count
         return true
     }
@@ -65,6 +78,7 @@ final class SharedParallelStorage {
     private var pending: [PendingWrite] = []
     private var bufferedBytes = 0
     private let batchBytes: Int
+    private let taskMaximum: Int
     private let budget: WriteBufferBudget?
     private var reservedBytes = 0
 
@@ -79,7 +93,9 @@ final class SharedParallelStorage {
         self.ranges = try Self.readRanges(item: item, segments: segments)
         self.sizes = Self.counts(ranges: ranges, segments: segments)
         self.budget = budget
-        self.batchBytes = bufferMegabytes == 0 ? Self.batchLimit(for: item.directory) : bufferMegabytes * 1024 * 1024
+        let diskBatch = Self.batchLimit(for: item.directory)
+        self.batchBytes = bufferMegabytes == 0 ? diskBatch : bufferMegabytes * 1024 * 1024
+        self.taskMaximum = (diskBatch == 4 * 1024 * 1024 ? 32 : 64) * 1024 * 1024
         if !FileManager.default.fileExists(atPath: item.partialURL.path) {
             guard FileManager.default.createFile(atPath: item.partialURL.path, contents: nil,
                                                  attributes: [.posixPermissions: 0o600]) else {
@@ -192,10 +208,10 @@ final class SharedParallelStorage {
         guard !ranges.contains(where: { $0.start < end && offset < $0.end }) else {
             throw SharedStorageError.invalidCheckpoint
         }
-        var reserved = budget?.reserve(data.count) ?? false
+        var reserved = budget?.reserve(data.count, owned: reservedBytes, taskMaximum: taskMaximum) ?? false
         if budget != nil && !reserved {
             try flush()
-            reserved = budget?.reserve(data.count) ?? false
+            reserved = budget?.reserve(data.count, owned: reservedBytes, taskMaximum: taskMaximum) ?? false
         }
         if reserved { reservedBytes += data.count }
         if let position = pending.lastIndex(where: { $0.segment == index }),

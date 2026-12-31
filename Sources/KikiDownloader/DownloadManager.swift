@@ -586,6 +586,7 @@ final class DownloadManager: NSObject, ObservableObject {
             try JSONEncoder().encode(value).write(to: networkSettingsURL, options: .atomic)
             let proxyChanged = networkSettings.followSystemProxy != value.followSystemProxy
             networkSettings = value
+            writeBufferBudget.setPlannedTasks(value.simultaneousTasks)
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
             if proxyChanged {
                 session?.finishTasksAndInvalidate()
@@ -610,6 +611,7 @@ final class DownloadManager: NSObject, ObservableObject {
                                                  from: Data(contentsOf: networkSettingsURL))
             guard value.isValid else { throw DownloadPerformanceError.invalidSettings }
             networkSettings = value
+            writeBufferBudget.setPlannedTasks(value.simultaneousTasks)
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
         } catch {
             networkSettings = NetworkDownloadSettings()

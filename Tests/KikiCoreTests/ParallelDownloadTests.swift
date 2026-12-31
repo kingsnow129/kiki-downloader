@@ -430,6 +430,54 @@ struct ParallelDownloadTests {
     }
 
     @Test
+    func sharedWriteBudgetDistributesCapacityAndUpdatesTaskCount() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let segments = [DownloadSegment(start: 0, end: 5)]
+        func item() -> DownloadItem {
+            var value = DownloadItem(id: UUID(), url: URL(string: "https://example.com/file")!,
+                                     directory: directory, name: "file")
+            value.expected = 6
+            value.validator = "\"v1\""
+            return value
+        }
+        let firstItem = item()
+        let secondItem = item()
+        let budget = WriteBufferBudget(bytes: 6, plannedTasks: 2)
+        let first = try SharedParallelStorage(item: firstItem, segments: segments,
+                                              budget: budget, bufferMegabytes: 64)
+        let second = try SharedParallelStorage(item: secondItem, segments: segments,
+                                               budget: budget, bufferMegabytes: 64)
+        try first.append(Data([1, 2]), at: 0)
+        try first.append(Data([3, 4]), at: 0)
+        #expect(try SharedParallelStorage.readSizes(item: firstItem, segments: segments) == [2])
+        try second.append(Data([5, 6, 7]), at: 0)
+        #expect(try SharedParallelStorage.readSizes(item: secondItem, segments: segments) == [0])
+
+        budget.setPlannedTasks(3)
+        try second.append(Data([8]), at: 0)
+        #expect(try SharedParallelStorage.readSizes(item: secondItem, segments: segments) == [3])
+        try first.close(flushPending: true)
+        try second.close(flushPending: true)
+        #expect(try Data(contentsOf: firstItem.partialURL) == Data([1, 2, 3, 4]))
+        #expect(try Data(contentsOf: secondItem.partialURL) == Data([5, 6, 7, 8]))
+    }
+
+    @Test
+    func sharedWriteBudgetEnforcesPerDiskTaskMaximum() {
+        let megabyte = 1024 * 1024
+        let budget = WriteBufferBudget(megabytes: 512)
+        budget.setPlannedTasks(1)
+        for maximum in [32 * megabyte, 64 * megabyte] {
+            #expect(!budget.reserve(maximum + 1, owned: 0, taskMaximum: maximum))
+            #expect(budget.reserve(maximum, owned: 0, taskMaximum: maximum))
+            #expect(!budget.reserve(1, owned: maximum, taskMaximum: maximum))
+            budget.release(maximum)
+        }
+    }
+
+    @Test
     func pan115ConnectionLimitRejectsInvalidAndUsesLowestPositiveValue() throws {
         let urls = [
             URL(string: "https://example.test/a?c=0")!,
