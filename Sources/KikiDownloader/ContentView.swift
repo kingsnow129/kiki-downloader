@@ -577,6 +577,14 @@ enum AppAppearance: String, CaseIterable, Identifiable {
         }
     }
 
+    var hint: String {
+        switch self {
+        case .system: return "跟随系统自动切换"
+        case .light: return "始终使用浅色界面，不受系统设置影响。"
+        case .dark: return "始终使用深色界面，不受系统设置影响。"
+        }
+    }
+
     func apply() {
         switch self {
         case .system:
@@ -589,6 +597,36 @@ enum AppAppearance: String, CaseIterable, Identifiable {
             }
             NSApp.appearance = appearance
         }
+    }
+}
+
+struct AppearanceColorPreview: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            swatch("页面底", color: Color(nsColor: .windowBackgroundColor), outlined: true)
+            swatch("卡片", color: Color(nsColor: .controlBackgroundColor), outlined: true)
+            swatch("主色", color: .primary)
+            swatch("正文", color: .secondary)
+        }
+    }
+
+    private func swatch(_ title: String, color: Color, outlined: Bool = false) -> some View {
+        VStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 7)
+                .fill(color)
+                .frame(width: 32, height: 32)
+                .overlay {
+                    if outlined {
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                    }
+                }
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
     }
 }
 
@@ -2027,7 +2065,7 @@ struct ContentView: View {
                                     Text("主题")
                                         .frame(width: 70, alignment: .leading)
                                     Picker("主题", selection: $appearance) {
-                                        ForEach(AppAppearance.allCases) { option in
+                                        ForEach([AppAppearance.light, .dark, .system]) { option in
                                             Text(option.title).tag(option)
                                         }
                                     }
@@ -2035,42 +2073,13 @@ struct ContentView: View {
                                     .pickerStyle(.segmented)
                                     .fixedSize()
                                 }
-                                Text("跟随系统自动切换")
+                                Text(appearance.hint)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                HStack(spacing: 12) {
-                                    VStack(spacing: 5) {
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .fill(Color(nsColor: .windowBackgroundColor))
-                                            .frame(width: 32, height: 32)
-                                            .overlay {
-                                                RoundedRectangle(cornerRadius: 7)
-                                                    .stroke(Color(nsColor: .separatorColor).opacity(0.5))
-                                            }
-                                        Text("页面底")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    VStack(spacing: 5) {
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .fill(Color(nsColor: .controlBackgroundColor))
-                                            .frame(width: 32, height: 32)
-                                            .overlay {
-                                                RoundedRectangle(cornerRadius: 7)
-                                                    .stroke(Color(nsColor: .separatorColor).opacity(0.5))
-                                            }
-                                        Text("卡片")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    VStack(spacing: 5) {
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .fill(Color.accentColor)
-                                            .frame(width: 32, height: 32)
-                                        Text("主色")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
+                                HStack(alignment: .top, spacing: 12) {
+                                    Text("配色预览")
+                                        .frame(width: 70, alignment: .leading)
+                                    AppearanceColorPreview()
                                 }
                             }
                         }

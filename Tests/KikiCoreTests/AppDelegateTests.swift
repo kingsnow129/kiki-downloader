@@ -10,6 +10,37 @@ private struct EmptyAppearanceAccountStorage: CloudAccountStorage {
 
 struct AppDelegateTests {
     @Test @MainActor
+    func appearancePreviewUsesLiveSystemColors() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 164, height: 55),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = NSHostingView(rootView: AppearanceColorPreview().fixedSize())
+        window.contentView = view
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try #require(NSAppearance(named: name))
+            view.appearance = appearance
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+            for (index, color) in [NSColor.windowBackgroundColor, .controlBackgroundColor,
+                                   .labelColor, .secondaryLabelColor].enumerated() {
+                var resolved: NSColor?
+                appearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.deviceRGB) }
+                let expected = try #require(resolved)
+                let actual = try #require(bitmap.colorAt(x: Int(CGFloat(16 + 44 * index) * scale),
+                                                        y: Int(16 * scale))?.usingColorSpace(.deviceRGB))
+                #expect(abs(actual.redComponent - expected.redComponent) < 0.08,
+                        "\(name.rawValue), \(index): \(actual) versus \(expected)")
+                #expect(abs(actual.greenComponent - expected.greenComponent) < 0.08)
+                #expect(abs(actual.blueComponent - expected.blueComponent) < 0.08)
+                #expect(abs(actual.alphaComponent - expected.alphaComponent) < 0.08)
+            }
+        }
+    }
+
+    @Test @MainActor
     func reopensOnlyWhenNoWindowIsVisible() {
         let delegate = AppDelegate()
         var reopened = 0

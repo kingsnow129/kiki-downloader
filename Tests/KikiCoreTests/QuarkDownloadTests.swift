@@ -218,9 +218,25 @@ private actor FakeShareService: CloudDownloadService {
     var alternateCalls = 0
     var refreshCalls = 0
     var deletedIDs: [String] = []
+    private var folderHeld = false
+    private var beginHeld = false
+    private var folderWaiter: CheckedContinuation<Void, Never>?
+    private var beginWaiter: CheckedContinuation<Void, Never>?
 
     func usePlaybackPath(_ path: String) { playbackPath = path }
     func useSourceFileID(_ fileID: String) { sourceFileID = fileID }
+    func holdFolder() { folderHeld = true }
+    func holdBegin() { beginHeld = true }
+    func releaseFolder() {
+        folderHeld = false
+        folderWaiter?.resume()
+        folderWaiter = nil
+    }
+    func releaseBegin() {
+        beginHeld = false
+        beginWaiter?.resume()
+        beginWaiter = nil
+    }
 
     func configure(directForbidden: Bool = false, directFailure: Bool = false,
                    beginFailure: BeginFailure = .none, failPoll: Bool = false,
@@ -282,6 +298,7 @@ private actor FakeShareService: CloudDownloadService {
     func createTemporaryDirectory(name: String) async throws -> String {
         folderCalls += 1
         folderNames.append(name)
+        if folderHeld { await withCheckedContinuation { folderWaiter = $0 } }
         if delayFolder { try await Task.sleep(nanoseconds: 300_000_000) }
         guard name.hasPrefix("Kiki-") else { throw CloudError.invalidResponse }
         return "temporary-folder"
@@ -296,6 +313,7 @@ private actor FakeShareService: CloudDownloadService {
         beginCalls += 1
         if cleanupInProgress { beginDuringCleanup = true }
         guard directoryID == "temporary-folder" else { throw CloudError.invalidResponse }
+        if beginHeld { await withCheckedContinuation { beginWaiter = $0 } }
         if delayBegin { try await Task.sleep(nanoseconds: 300_000_000) }
         switch beginFailure {
         case .none: return "transfer-task"
@@ -528,7 +546,9 @@ struct QuarkDownloadTests {
     @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
     func sharedFolderWaitCanBePaused(provider: CloudProvider) async throws {
         let service = FakeShareService()
-        await service.configure(directFailure: true, delayFolder: true)
+        await service.configure(directFailure: true)
+        await service.holdFolder()
+        defer { Task { await service.releaseFolder() } }
         let fixture = try ShareFixture(service: service, provider: provider)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let first = try fixture.add()
@@ -542,9 +562,11 @@ struct QuarkDownloadTests {
             if await service.sourceCalls == 2 { break }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
+        try #require(await service.sourceCalls == 2)
         fixture.manager.pause(second)
         let paused = try await fixture.wait(second) { $0.status == .paused }
         #expect(paused.cloudShare?.temporaryFolderID == nil)
+        await service.releaseFolder()
         let finished = try await fixture.wait(first) { $0.status == .completed || $0.status == .failed }
         #expect(finished.status == .completed, "\(finished.error ?? "")")
         #expect(await service.folderCalls == 1)
@@ -2422,7 +2444,9 @@ struct QuarkDownloadTests {
     @Test @MainActor
     func pauseDuringSaveRecordsTaskBeforeStopping() async throws {
         let service = FakeShareService()
-        await service.configure(directFailure: true, delayBegin: true)
+        await service.configure(directFailure: true)
+        await service.holdBegin()
+        defer { Task { await service.releaseBegin() } }
         let f = try ShareFixture(service: service)
         defer { try? FileManager.default.removeItem(at: f.root) }
         let id = try f.add()
@@ -2430,8 +2454,9 @@ struct QuarkDownloadTests {
             if await service.beginCalls == 1 { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(await service.beginCalls == 1)
+        try #require(await service.beginCalls == 1)
         f.manager.pause(id)
+        await service.releaseBegin()
         let paused = try await f.wait(id) { $0.status == .paused }
         #expect(paused.cloudShare?.phase == .transferring)
         #expect(paused.cloudShare?.transferTaskID == "transfer-task")
