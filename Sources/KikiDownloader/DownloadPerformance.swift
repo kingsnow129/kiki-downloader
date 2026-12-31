@@ -1,4 +1,29 @@
 import Foundation
+import CFNetwork
+
+enum NetworkProxy {
+    static func configuration(ephemeral: Bool = true) -> URLSessionConfiguration {
+        let configuration: URLSessionConfiguration = ephemeral ? .ephemeral : .default
+        let follow = UserDefaults.standard.object(forKey: "kiki.followSystemProxy") as? Bool ?? true
+        apply(to: configuration, followSystemProxy: follow)
+        return configuration
+    }
+
+    static func apply(to configuration: URLSessionConfiguration, followSystemProxy: Bool) {
+        if followSystemProxy {
+            configuration.connectionProxyDictionary = nil
+            return
+        }
+        configuration.connectionProxyDictionary = [
+            kCFNetworkProxiesHTTPEnable as String: 0,
+            kCFNetworkProxiesHTTPSEnable as String: 0,
+            kCFNetworkProxiesSOCKSEnable as String: 0,
+            kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+            kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
+            kCFNetworkProxiesExceptionsList as String: ["*"]
+        ]
+    }
+}
 
 enum DownloadPerformanceTier: String, Codable, CaseIterable, Identifiable {
     case standard, boost, overload

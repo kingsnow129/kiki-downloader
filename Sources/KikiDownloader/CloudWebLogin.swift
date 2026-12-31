@@ -118,7 +118,7 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
                             continuation.resume(returning: $0)
                         }
                     }
-                    let candidate = try await MobileProvider.verify(cookies: cookies)
+                    let candidate = try await MobileProvider.verify(cookies: cookies, configuration: NetworkProxy.configuration())
                     let existing = accounts.accounts.first {
                         $0.cloud == .mobile && $0.mobileUserID == candidate.mobileUserID
                     }
@@ -135,7 +135,7 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
                             continuation.resume(returning: $0)
                         }
                     }
-                    let candidate = try await TianyiProvider.verify(cookies: cookies)
+                    let candidate = try await TianyiProvider.verify(cookies: cookies, configuration: NetworkProxy.configuration())
                     let existing = accounts.accounts.first {
                         $0.cloud == .tianyi && $0.tianyiUserID == candidate.tianyiUserID
                     }
@@ -153,7 +153,7 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
                             continuation.resume(returning: $0)
                         }
                     }
-                    let candidate = try await Pan115Provider.verify(cookies: cookies)
+                    let candidate = try await Pan115Provider.verify(cookies: cookies, configuration: NetworkProxy.configuration())
                     let existing = accounts.accounts.first {
                         $0.cloud == .pan115 && $0.pan115UserID == candidate.pan115UserID
                     }
@@ -171,7 +171,7 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
                         }
                     }
                     try Task.checkCancellation()
-                    let session = URLSession(configuration: .ephemeral)
+                    let session = URLSession(configuration: NetworkProxy.configuration())
                     defer { session.invalidateAndCancel() }
                     account = try await provider.definition.verifyWebLogin(cookies: cookies, session: session)
                 }
@@ -215,7 +215,7 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
         while names.contains("迅雷账号 \(index)") { index += 1 }
         let account = CloudAccount(id: id, name: existing?.name ?? "迅雷账号 \(index)", cookies: [],
                                    provider: .xunlei, xunleiCredential: credential)
-        try await XunleiDriveService(account: account).verify()
+        try await XunleiDriveService(account: account, configuration: NetworkProxy.configuration()).verify()
         return account
     }
 
@@ -230,7 +230,7 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
         let account = CloudAccount(id: existing?.id ?? "pikpak:\(UUID().uuidString)",
                                    name: existing?.name ?? "PikPak 账号 \(index)", cookies: [],
                                    provider: .pikpak, pikPakCredential: credential)
-        try await PikPakDriveService(account: account).verify()
+        try await PikPakDriveService(account: account, configuration: NetworkProxy.configuration()).verify()
         return account
     }
 

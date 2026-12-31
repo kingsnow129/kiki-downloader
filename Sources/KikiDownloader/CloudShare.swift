@@ -31,8 +31,7 @@ struct CloudShareReference: Codable {
                 throw CloudError.requestFailed("百度网盘提取码应为 4 位字母或数字。")
             }
             self.passcode = code
-        } else if (cloud == .xunlei || cloud == .mobile || cloud == .pikpak || cloud == .tianyi
-                   || cloud == .pan115), enteredPasscode.isEmpty {
+        } else if enteredPasscode.isEmpty {
             var values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                 .filter { $0.name == (cloud == .pikpak ? "pass_code"
                     : (cloud == .tianyi ? "accessCode" : (cloud == .pan115 ? "password" : "pwd"))) }
@@ -42,14 +41,14 @@ struct CloudShareReference: Codable {
                     .filter { $0.name == "password" }.compactMap(\.value) ?? []
                 values.append(contentsOf: fragmentValues)
             }
-            if (cloud == .mobile || cloud == .pikpak || cloud == .tianyi || cloud == .pan115), values.count > 1 {
+            if values.count > 1 {
                 throw CloudError.requestFailed("链接包含多个提取码，请手动填写。")
             }
             var code = values.count == 1 ? values[0].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             if cloud == .pan115, code.isEmpty {
                 code = Pan115Provider.commandPasscode(from: url) ?? ""
             }
-            if cloud == .mobile, code.isEmpty,
+            if code.isEmpty,
                let match = input.range(of: #"(提取码|访问码|密码)[：:\s]*[A-Za-z0-9]{4,8}(?![A-Za-z0-9])"#,
                                        options: .regularExpression),
                let separator = input[match].range(of: #"[A-Za-z0-9]{4,8}$"#, options: .regularExpression) {
@@ -69,6 +68,20 @@ struct CloudShareReference: Codable {
         guard let page = parts.url else { throw CloudError.invalidResponse }
         return page
     }
+}
+
+func autofilledSharePasscode(previous: String, input: String, currentPasscode: String) -> String? {
+    guard currentPasscode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    let old = Array(previous)
+    let new = Array(input)
+    let prefix = zip(old, new).prefix { $0 == $1 }.count
+    let oldRemainder = old.dropFirst(prefix)
+    let newRemainder = new.dropFirst(prefix)
+    let suffix = zip(oldRemainder.reversed(), newRemainder.reversed()).prefix { $0 == $1 }.count
+    guard new.count - prefix - suffix > 1,
+          let reference = try? CloudShareReference(input: input, passcode: ""),
+          !reference.passcode.isEmpty else { return nil }
+    return reference.passcode
 }
 
 struct CloudFileEntry: Decodable, Identifiable {

@@ -489,6 +489,35 @@ struct QuarkShareTests {
     }
 
     @Test
+    func shareLinkPasscodesAutofillOnBulkInsertionWithoutOverridingManualInput() throws {
+        let cases = [
+            ("https://pan.quark.cn/s/abc123?pwd=a1b2", "a1b2"),
+            ("分享 https://drive.uc.cn/s/abc123 提取码：b2c3", "b2c3"),
+            ("https://www.alipan.com/s/abc123 提取码: c3d4", "c3d4"),
+            ("https://pan.xunlei.com/s/abc?pwd=d4e5", "d4e5"),
+            ("https://pan.baidu.com/s/1abc?pwd=e5f6", "e5f6"),
+            ("https://yun.139.com/w/i/abc123 提取码：f6g7", "f6g7"),
+            ("https://mypikpak.com/s/share?pass_code=g7h8", "g7h8"),
+            ("https://cloud.189.cn/t/share?accessCode=h8i9", "h8i9"),
+            ("https://115.com/s/share?password=i9j0", "i9j0")
+        ]
+        for (input, expected) in cases {
+            #expect(try CloudShareReference(input: input, passcode: "").passcode == expected)
+            #expect(try CloudShareReference(input: input, passcode: "m123").passcode == "m123")
+            #expect(autofilledSharePasscode(previous: "", input: input, currentPasscode: "") == expected)
+            #expect(autofilledSharePasscode(previous: "", input: input, currentPasscode: "manual") == nil)
+        }
+        #expect(autofilledSharePasscode(previous: "old text", input: cases[0].0,
+                                       currentPasscode: " ") == "a1b2")
+        #expect(autofilledSharePasscode(previous: "https://pan.quark.cn/s/abc123?pwd=a",
+            input: "https://pan.quark.cn/s/abc123?pwd=ab", currentPasscode: "") == nil)
+        #expect(autofilledSharePasscode(previous: "", input: "https://example.com/s/abc?pwd=a1b2",
+                                       currentPasscode: "") == nil)
+        #expect(autofilledSharePasscode(previous: "", input: "https://pan.quark.cn/s/abc123?pwd=a&pwd=b",
+                                       currentPasscode: "") == nil)
+    }
+
+    @Test
     func readsEveryPageAndNavigatesDirectories() async throws {
         let client = try shareClient()
         let share = try CloudShareReference(input: "https://pan.quark.cn/s/abc123", passcode: "1234")

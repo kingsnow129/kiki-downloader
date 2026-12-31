@@ -31,7 +31,7 @@ final class XunleiRenewal {
             try await XunleiRefreshClient().refresh($0)
          },
          verify: @escaping @MainActor (CloudAccount) async throws -> Void = {
-            try await XunleiDriveService(account: $0).verify()
+            try await XunleiDriveService(account: $0, configuration: NetworkProxy.configuration()).verify()
          }) {
         self.accounts = accounts
         self.obtain = obtain

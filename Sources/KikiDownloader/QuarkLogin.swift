@@ -23,7 +23,7 @@ private struct QuarkQRResponse: Decodable {
 final class QuarkLoginClient {
     private let session: URLSession
 
-    init(session: URLSession = URLSession(configuration: .ephemeral)) {
+    init(session: URLSession = URLSession(configuration: NetworkProxy.configuration())) {
         self.session = session
     }
 

@@ -50,12 +50,12 @@ enum CloudProviders {
     }
 
     static func service(account: CloudAccount,
-                        configuration: URLSessionConfiguration = .ephemeral) throws -> any CloudDriveService {
+                        configuration: URLSessionConfiguration = NetworkProxy.configuration()) throws -> any CloudDriveService {
         try account.cloud.definition.makeService(account: account, configuration: configuration)
     }
 
     static func shareService(provider: CloudProvider, account: CloudAccount?,
-                             configuration: URLSessionConfiguration = .ephemeral) throws -> any CloudShareService {
+                             configuration: URLSessionConfiguration = NetworkProxy.configuration()) throws -> any CloudShareService {
         if let account {
             guard account.cloud == provider else {
                 throw CloudError.requestFailed("分享链接与网盘账号不匹配。")

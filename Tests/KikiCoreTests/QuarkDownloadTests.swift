@@ -417,6 +417,31 @@ private struct ShareFixture {
 @Suite
 struct QuarkDownloadTests {
     @Test @MainActor
+    func proxyChangeRecreatesCloudDownloadSession() async throws {
+        let fixture = try ShareFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        var sessionsCreated = 0
+        fixture.manager.shareSessionConfiguration = {
+            sessionsCreated += 1
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [ShareAssetProtocol.self]
+            return configuration
+        }
+        let first = try fixture.add()
+        let completed = try await fixture.wait(first) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed)
+        #expect(sessionsCreated == 1)
+
+        var settings = fixture.manager.networkSettings
+        settings.followSystemProxy.toggle()
+        fixture.manager.setNetworkSettings(settings)
+        let second = try fixture.add()
+        let next = try await fixture.wait(second) { $0.status == .completed || $0.status == .failed }
+        #expect(next.status == .completed)
+        #expect(sessionsCreated == 2)
+    }
+
+    @Test @MainActor
     func disabledAutoCleanupKeepsCompletedCopyAcrossRestart() async throws {
         let service = FakeShareService()
         await service.configure(directFailure: true)

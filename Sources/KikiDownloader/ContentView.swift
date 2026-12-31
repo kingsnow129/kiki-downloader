@@ -614,6 +614,7 @@ private final class SidebarState: ObservableObject {
 @MainActor
 private final class CloudShareViewState: ObservableObject {
     @Published var shareInput = ""
+    var previousShareInput = ""
     @Published var sharePasscode = ""
     @Published var shareReference: CloudShareReference?
     @Published var shareToken: String?
@@ -973,6 +974,15 @@ struct ContentView: View {
                 HStack(spacing: 14) {
                     TextField("粘贴分享链接", text: $share.shareInput)
                         .downloadField(trailingInset: !share.shareInput.isEmpty ? 20 : 0)
+                        .onAppear { share.previousShareInput = share.shareInput }
+                        .onChange(of: share.shareInput) { input in
+                            let previous = share.previousShareInput
+                            share.previousShareInput = input
+                            if let code = autofilledSharePasscode(previous: previous, input: input,
+                                                                  currentPasscode: share.sharePasscode) {
+                                share.sharePasscode = code
+                            }
+                        }
                         .overlay(alignment: .trailing) {
                             if !share.shareInput.isEmpty {
                                 ShareLinkClearButton {
@@ -1979,6 +1989,10 @@ struct ContentView: View {
                                     .toggleStyle(.switch)
                                     .controlSize(.small)
                                 }
+                                Text("影响新建的下载及网盘 API 会话；已有会话保持不变。登录页面和百度网盘网页使用系统代理。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
 
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("换链加速")

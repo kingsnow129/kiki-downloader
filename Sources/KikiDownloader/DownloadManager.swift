@@ -279,11 +279,7 @@ final class DownloadManager: NSObject, ObservableObject {
     var retryDelay: TimeInterval = 180
     var rateLimitBaseDelay: TimeInterval = 180
     var downloadSessionConfiguration: () -> URLSessionConfiguration = {
-        let configuration = URLSessionConfiguration.default
-        if UserDefaults.standard.object(forKey: "kiki.followSystemProxy") as? Bool == false {
-            configuration.connectionProxyDictionary = [:]
-        }
-        return configuration
+        NetworkProxy.configuration(ephemeral: false)
     }
     var cloudAccountLookup: (@MainActor (String) -> CloudAccount?)?
     var selectedCloudAccount: (@MainActor (CloudProvider) -> CloudAccount?)?
@@ -291,11 +287,7 @@ final class DownloadManager: NSObject, ObservableObject {
         try CloudProviders.service(account: $0)
     }
     var shareSessionConfiguration: () -> URLSessionConfiguration = {
-        let configuration = URLSessionConfiguration.ephemeral
-        if UserDefaults.standard.object(forKey: "kiki.followSystemProxy") as? Bool == false {
-            configuration.connectionProxyDictionary = [:]
-        }
-        return configuration
+        NetworkProxy.configuration()
     }
     var availableDiskSpace: (URL) throws -> Int64 = { directory in
         let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
@@ -306,21 +298,27 @@ final class DownloadManager: NSObject, ObservableObject {
     }
     private var terminationCompletion: ((String?) -> Void)?
     private var terminationError: String?
-    private lazy var session: URLSession = {
+    private var session: URLSession?
+    private var shareSession: URLSession?
+
+    private func transferSession(cloud: Bool) -> URLSession {
+        if let existing = cloud ? shareSession : session { return existing }
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
-        return URLSession(configuration: downloadSessionConfiguration(), delegate: self, delegateQueue: queue)
-    }()
-    private lazy var shareSession: URLSession = {
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        let configuration = shareSessionConfiguration()
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-        session.sessionDescription = "quark-share"
-        return session
-    }()
+        let configuration = cloud ? shareSessionConfiguration() : downloadSessionConfiguration()
+        if cloud {
+            configuration.httpShouldSetCookies = false
+            configuration.urlCredentialStorage = nil
+        }
+        let created = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        if cloud {
+            created.sessionDescription = "quark-share"
+            shareSession = created
+        } else {
+            session = created
+        }
+        return created
+    }
 
     init(stateDirectory: URL? = nil) {
         self.stateDirectory = stateDirectory ?? FileManager.default.urls(
@@ -586,8 +584,15 @@ final class DownloadManager: NSObject, ObservableObject {
         do {
             guard value.isValid else { throw DownloadPerformanceError.invalidSettings }
             try JSONEncoder().encode(value).write(to: networkSettingsURL, options: .atomic)
+            let proxyChanged = networkSettings.followSystemProxy != value.followSystemProxy
             networkSettings = value
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
+            if proxyChanged {
+                session?.finishTasksAndInvalidate()
+                shareSession?.finishTasksAndInvalidate()
+                session = nil
+                shareSession = nil
+            }
             performanceError = nil
             drainDownloadQueue()
         } catch {
@@ -596,7 +601,10 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func loadNetworkSettings() {
-        guard FileManager.default.fileExists(atPath: networkSettingsURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: networkSettingsURL.path) else {
+            UserDefaults.standard.set(networkSettings.followSystemProxy, forKey: "kiki.followSystemProxy")
+            return
+        }
         do {
             let value = try JSONDecoder().decode(NetworkDownloadSettings.self,
                                                  from: Data(contentsOf: networkSettingsURL))
@@ -605,6 +613,7 @@ final class DownloadManager: NSObject, ObservableObject {
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
         } catch {
             networkSettings = NetworkDownloadSettings()
+            UserDefaults.standard.set(networkSettings.followSystemProxy, forKey: "kiki.followSystemProxy")
         }
     }
 
@@ -1795,7 +1804,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
                 request.setValue(validator, forHTTPHeaderField: "If-Range")
             }
-            let task = (item.isCloudTask ? shareSession : session).dataTask(with: request)
+            let task = transferSession(cloud: item.isCloudTask).dataTask(with: request)
             task.taskDescription = id.uuidString
             transfers[id] = Transfer(task: task, partialURL: item.partialURL, offset: offset,
                                      hadPartial: size > 0, validator: item.validator, isProbe: isProbe,

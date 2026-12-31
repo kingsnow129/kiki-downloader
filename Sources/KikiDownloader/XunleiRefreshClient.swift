@@ -8,7 +8,7 @@ struct XunleiRefreshResult {
 final class XunleiRefreshClient {
     private let session: URLSession
 
-    init(configuration: URLSessionConfiguration = .ephemeral) {
+    init(configuration: URLSessionConfiguration = NetworkProxy.configuration()) {
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil

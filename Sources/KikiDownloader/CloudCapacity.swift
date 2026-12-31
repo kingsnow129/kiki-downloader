@@ -42,7 +42,7 @@ protocol CloudCapacityLoading {
 struct CloudCapacityClient: CloudCapacityLoading {
     private let makeConfiguration: () -> URLSessionConfiguration
 
-    init(makeConfiguration: @escaping () -> URLSessionConfiguration = { .ephemeral }) {
+    init(makeConfiguration: @escaping () -> URLSessionConfiguration = { NetworkProxy.configuration() }) {
         self.makeConfiguration = makeConfiguration
     }
 

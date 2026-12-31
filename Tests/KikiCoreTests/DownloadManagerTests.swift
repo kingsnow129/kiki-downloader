@@ -1,4 +1,5 @@
 import Foundation
+import CFNetwork
 import Testing
 @testable import KikiDownloader
 
@@ -138,6 +139,110 @@ private final class RetryMockProtocol: URLProtocol {
 }
 
 struct DownloadManagerTests {
+    @Test
+    func directProxyConfigurationBypassesConfiguredHTTPProxy() async throws {
+        let server = Process()
+        let output = Pipe()
+        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        server.arguments = ["-u", "-c", """
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'proxy' if self.path.startswith('http://') else b'direct')
+            def log_message(self, format, *args):
+                pass
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        print(server.server_port, flush=True)
+        server.serve_forever()
+        """]
+        server.standardOutput = output
+        try server.run()
+        defer { server.terminate(); server.waitUntilExit() }
+        var line = Data()
+        while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty, byte != Data([10]) {
+            line.append(byte)
+        }
+        let port = try #require(Int(String(decoding: line, as: UTF8.self)))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 3
+        configuration.connectionProxyDictionary = ["HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": port]
+        let target = try #require(URL(string: "http://127.0.0.1:\(port)/test"))
+        let proxySession = URLSession(configuration: configuration)
+        defer { proxySession.invalidateAndCancel() }
+        let (body, _) = try await proxySession.data(from: target)
+        #expect(body == Data("proxy".utf8))
+
+        NetworkProxy.apply(to: configuration, followSystemProxy: false)
+        let directSettings = try #require(configuration.connectionProxyDictionary) as CFDictionary
+        for address in ["http://example.test/file", "https://example.test/file"] {
+            let url = try #require(URL(string: address))
+            let proxies = CFNetworkCopyProxiesForURL(url as CFURL, directSettings).takeRetainedValue() as NSArray
+            let proxy = try #require(proxies.firstObject as? NSDictionary)
+            #expect(proxy[kCFProxyTypeKey] as? String == kCFProxyTypeNone as String)
+        }
+        let directSession = URLSession(configuration: configuration)
+        defer { directSession.invalidateAndCancel() }
+        let (directBody, _) = try await directSession.data(from: target)
+        #expect(directBody == Data("direct".utf8))
+        NetworkProxy.apply(to: configuration, followSystemProxy: true)
+        #expect(configuration.connectionProxyDictionary == nil)
+    }
+
+    @Test @MainActor
+    func proxyChangeRecreatesSessionWithoutCancellingExistingDownload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let keys = (0..<3).map { _ in UUID().uuidString }
+        defer {
+            QueuedDownloadMockProtocol.clear(keys)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        manager.directory = root
+        var sessionsCreated = 0
+        manager.downloadSessionConfiguration = {
+            sessionsCreated += 1
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [QueuedDownloadMockProtocol.self]
+            return configuration
+        }
+        #expect(manager.add("https://queue.example.test/\(keys[0])"))
+        let first = try #require(manager.items.first?.id)
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[0]) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(QueuedDownloadMockProtocol.startCount(keys[0]) == 1)
+        #expect(sessionsCreated == 1)
+
+        var settings = manager.networkSettings
+        settings.followSystemProxy.toggle()
+        manager.setNetworkSettings(settings)
+        #expect(manager.add("https://queue.example.test/\(keys[1])"))
+        let second = try #require(manager.items.first?.id)
+        #expect(sessionsCreated == 2)
+
+        settings.simultaneousTasks = 0
+        settings.followSystemProxy.toggle()
+        manager.setNetworkSettings(settings)
+        #expect(manager.performanceError != nil)
+        #expect(manager.add("https://queue.example.test/\(keys[2])"))
+        let third = try #require(manager.items.first?.id)
+        #expect(sessionsCreated == 2)
+        for key in keys {
+            for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) == 0 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(QueuedDownloadMockProtocol.startCount(key) == 1)
+            QueuedDownloadMockProtocol.finish(key)
+        }
+        for id in [first, second, third] {
+            let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+            #expect(item.status == .completed)
+        }
+    }
+
     @Test @MainActor
     func queuedTasksRestoreAsPaused() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
