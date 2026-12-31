@@ -1976,14 +1976,16 @@ struct ContentView: View {
                                             settings.hddConnectionLimit = value
                                             manager.setNetworkSettings(settings)
                                         })) {
-                                        ForEach([8,16,32,64,96,128,192,256,512,1024], id: \.self) { value in
+                                        let choices = [8, 16, 32, 64, 96, 128, 192, 256, 512, 1024]
+                                        ForEach((choices + (choices.contains(manager.networkSettings.hddConnectionLimit)
+                                            ? [] : [manager.networkSettings.hddConnectionLimit])).sorted(), id: \.self) { value in
                                             Text("\(value)").tag(value)
                                         }
                                     }
                                     .labelsHidden()
                                     .pickerStyle(.menu)
                                     .frame(width: 120, height: 34)
-                                    .disabled(true)
+                                    .help("同一机械盘同时运行一个下载任务；设置变更从下次启动任务时生效。")
                                 }
 
                                 HStack(alignment: .center, spacing: 12) {
@@ -2009,7 +2011,7 @@ struct ContentView: View {
                                     .frame(width: 180, height: 34)
                                     .disabled(true)
                                 }
-                                Text("机械盘连接上限和全局限速尚未接入，暂不可设置。")
+                                Text("同一机械盘同时运行一个任务，连接上限在任务启动时生效。全局限速尚未接入。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -2481,8 +2483,8 @@ struct ContentView: View {
             .padding(.vertical, 4)
 
             Text(sidebar.diskMediaDraft == .auto
-                 ? "软件会读取下载目录所在磁盘类型，并自动选择批量写入方式。"
-                 : "手动选择后，所有新建共写下载任务都会使用该磁盘类型。")
+                 ? "软件会读取目标磁盘类型，用于下载任务调度及共写批量写入。"
+                 : "手动选择后，新启动的下载任务将按此磁盘类型调度，共写任务也会使用对应的批量写入方式。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let error = manager.performanceError {

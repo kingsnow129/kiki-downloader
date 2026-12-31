@@ -30,8 +30,8 @@ struct MainWindow: View {
         ContentView(manager: manager, cloudAccounts: cloudAccounts, shareLibrary: shareLibrary,
                     appearance: $appearance)
             .frame(minWidth: 720, minHeight: 480)
+            .modifier(AppAppearanceModifier(appearance: appearance))
             .onAppear {
-                appearance.apply()
                 if AliyunRenewal.shared == nil {
                     AliyunRenewal.shared = AliyunRenewal(accounts: cloudAccounts)
                     CloudWebSessions.cleanupPending(accounts: cloudAccounts, provider: .aliyun)
@@ -58,6 +58,15 @@ struct MainWindow: View {
                 }
                 appDelegate.presentBrowserRequests()
             }
+    }
+}
+
+struct AppAppearanceModifier: ViewModifier {
+    let appearance: AppAppearance
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { appearance.apply() }
             .onChange(of: appearance) { $0.apply() }
     }
 }

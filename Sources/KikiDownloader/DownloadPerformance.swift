@@ -81,6 +81,127 @@ enum DiskMediaMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum DiskMediaDetector {
+    struct Result {
+        let physicalDisks: Set<String>?
+        let isHDD: Bool
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cache: [String: (time: TimeInterval, result: Result)] = [:]
+
+    private final class ProcessOutput {
+        var data = Data()
+    }
+
+    static func treatsAsHDD(_ directory: URL, mode: DiskMediaMode) -> Bool {
+        switch mode {
+        case .ssd: return false
+        case .hdd: return true
+        case .auto: break
+        }
+        return detect(directory, mode: mode).isHDD
+    }
+
+    static func detect(_ directory: URL, mode: DiskMediaMode) -> Result {
+        let fallback = Result(physicalDisks: nil, isHDD: mode != .ssd)
+        do {
+            let values = try directory.resourceValues(forKeys: [.volumeIsLocalKey])
+            guard values.volumeIsLocal == true else {
+                NSLog("Kiki: 无法确定本地磁盘类型，使用保守的磁盘设置。")
+                return fallback
+            }
+            var volume: AnyObject?
+            try (directory as NSURL).getResourceValue(&volume, forKey: .volumeURLKey)
+            guard let volumeURL = volume as? URL else {
+                NSLog("Kiki: 无法确定磁盘挂载点，使用保守的磁盘设置。")
+                return fallback
+            }
+            let volumeUUID = try volumeURL.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            let cacheKey = volumeUUID.map { volumeURL.path + ":" + $0 }
+            if let cacheKey {
+                cacheLock.lock()
+                let cached = cache[cacheKey]
+                cacheLock.unlock()
+                if let cached, ProcessInfo.processInfo.systemUptime - cached.time < 10 {
+                    return Result(physicalDisks: cached.result.physicalDisks,
+                                  isHDD: mode == .auto ? cached.result.isHDD : mode == .hdd)
+                }
+            }
+            let process = Process()
+            let output = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+            process.arguments = ["info", "-plist", volumeURL.path]
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let result = ProcessOutput()
+            let finished = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).async {
+                result.data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                finished.signal()
+            }
+            guard finished.wait(timeout: .now() + 5) == .success else {
+                if process.isRunning { process.terminate() }
+                NSLog("Kiki: 磁盘检测超时，使用保守的磁盘设置。")
+                return fallback
+            }
+            let data = result.data
+            guard process.terminationStatus == 0,
+                  let properties = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                NSLog("Kiki: 无法识别磁盘类型，使用保守的磁盘设置。")
+                return fallback
+            }
+            let disks = physicalDisks(in: properties)
+            if disks == nil {
+                NSLog("Kiki: 无法确定物理磁盘归属，将保守调度下载任务。")
+            }
+            guard let solidState = properties["SolidState"] as? Bool else {
+                NSLog("Kiki: 无法识别磁盘类型，使用保守的磁盘设置。")
+                return Result(physicalDisks: disks, isHDD: mode != .ssd)
+            }
+            let detected = Result(physicalDisks: disks, isHDD: !solidState)
+            if let cacheKey, disks != nil {
+                let now = ProcessInfo.processInfo.systemUptime
+                cacheLock.lock()
+                cache = cache.filter { now - $0.value.time < 10 }
+                cache[cacheKey] = (now, detected)
+                cacheLock.unlock()
+            }
+            return Result(physicalDisks: detected.physicalDisks,
+                          isHDD: mode == .auto ? detected.isHDD : mode == .hdd)
+        } catch {
+            NSLog("Kiki: 无法识别磁盘类型，使用保守的磁盘设置：%@", error.localizedDescription)
+            return fallback
+        }
+    }
+
+    static func physicalDisks(in properties: [String: Any]) -> Set<String>? {
+        let stores = properties["APFSPhysicalStores"] as? [[String: Any]]
+        if properties["APFSPhysicalStores"] != nil && stores == nil { return nil }
+        let identifiers = stores?.compactMap { $0["APFSPhysicalStore"] as? String }
+            ?? ((properties["FilesystemName"] as? String) == "APFS" ? []
+                : (properties["ParentWholeDisk"] as? String).map { [$0] } ?? [])
+        let disks = Set(identifiers.compactMap { identifier -> String? in
+            guard identifier.range(of: #"^disk[0-9]+(s[0-9]+)*$"#, options: .regularExpression) != nil else {
+                return nil
+            }
+            let digits = identifier.dropFirst(4).prefix(while: { $0 >= "0" && $0 <= "9" })
+            guard !digits.isEmpty else { return nil }
+            return "disk\(digits)"
+        })
+        let physicalBuses = ["USB", "SATA", "NVMe", "Apple Fabric", "Thunderbolt", "FireWire"]
+        guard physicalBuses.contains(properties["BusProtocol"] as? String ?? ""),
+              stores == nil || stores?.count == identifiers.count,
+              !identifiers.isEmpty, !disks.isEmpty,
+              identifiers.allSatisfy({ identifier in
+                  identifier.range(of: #"^disk[0-9]+(s[0-9]+)*$"#, options: .regularExpression) != nil
+              }) else { return nil }
+        return disks
+    }
+}
+
 struct NetworkDownloadSettings: Codable, Equatable {
     var simultaneousTasks: Int = 3
     var hddConnectionLimit: Int = 32
@@ -103,11 +224,13 @@ struct DownloadStorageSettings: Codable, Equatable {
 enum DownloadPerformanceError: LocalizedError {
     case invalidSettings
     case invalidProviderLimit
+    case diskReservationUnavailable
 
     var errorDescription: String? {
         switch self {
         case .invalidSettings: return "下载并发设置无效。"
         case .invalidProviderLimit: return "115 下载链接中的并发限制无效，未启动分片下载。"
+        case .diskReservationUnavailable: return "无法确认下载任务的磁盘连接预算，请重试。"
         }
     }
 }

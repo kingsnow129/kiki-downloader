@@ -3,9 +3,12 @@ import SwiftUI
 import Testing
 @testable import KikiDownloader
 
-private struct EmptyAppearanceAccountStorage: CloudAccountStorage {
-    func read() throws -> Data? { nil }
-    func write(_ data: Data) throws {}
+private struct AppearanceTestView: View {
+    @AppStorage("appearance") private var appearance: AppAppearance = .system
+
+    var body: some View {
+        Color.clear.modifier(AppAppearanceModifier(appearance: appearance))
+    }
 }
 
 struct AppDelegateTests {
@@ -63,13 +66,7 @@ struct AppDelegateTests {
         defaults.set("dark", forKey: "appearance")
         app.appearance = NSAppearance(named: .aqua)
 
-        let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: state) }
-        let manager = DownloadManager(stateDirectory: state)
-        let accounts = CloudAccounts(storage: EmptyAppearanceAccountStorage())
-        let content = MainWindow(manager: manager, cloudAccounts: accounts,
-                                 shareLibrary: CloudShareLibrary(directory: state), appDelegate: AppDelegate())
-            .defaultAppStorage(defaults)
+        let content = AppearanceTestView().defaultAppStorage(defaults)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 480),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

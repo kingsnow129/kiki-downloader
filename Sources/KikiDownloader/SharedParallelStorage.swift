@@ -281,46 +281,9 @@ final class SharedParallelStorage {
     }
 
     private static func batchLimit(for directory: URL) -> Int {
-        if let raw = UserDefaults.standard.string(forKey: "kiki.diskMedia"),
-           let mode = DiskMediaMode(rawValue: raw) {
-            switch mode {
-            case .ssd: return 4 * 1024 * 1024
-            case .hdd: return 16 * 1024 * 1024
-            case .auto: break
-            }
-        }
-        do {
-            let values = try directory.resourceValues(forKeys: [.volumeIsLocalKey])
-            guard values.volumeIsLocal == true else {
-                NSLog("Kiki: 无法确定本地磁盘类型，使用保守的批量写入设置。")
-                return 16 * 1024 * 1024
-            }
-            var volume: AnyObject?
-            try (directory as NSURL).getResourceValue(&volume, forKey: .volumeURLKey)
-            guard let volumeURL = volume as? URL else {
-                NSLog("Kiki: 无法确定磁盘挂载点，使用保守的批量写入设置。")
-                return 16 * 1024 * 1024
-            }
-            let process = Process()
-            let output = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-            process.arguments = ["info", "-plist", volumeURL.path]
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0,
-                  let properties = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                  let solidState = properties["SolidState"] as? Bool else {
-                NSLog("Kiki: 无法识别磁盘类型，使用保守的批量写入设置。")
-                return 16 * 1024 * 1024
-            }
-            return (solidState ? 4 : 16) * 1024 * 1024
-        } catch {
-            NSLog("Kiki: 无法识别磁盘类型，使用保守的批量写入设置：%@", error.localizedDescription)
-            return 16 * 1024 * 1024
-        }
+        let mode = UserDefaults.standard.string(forKey: "kiki.diskMedia")
+            .flatMap(DiskMediaMode.init(rawValue:)) ?? .auto
+        return (DiskMediaDetector.treatsAsHDD(directory, mode: mode) ? 16 : 4) * 1024 * 1024
     }
 }
 

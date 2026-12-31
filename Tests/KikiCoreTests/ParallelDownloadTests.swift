@@ -13,10 +13,11 @@ struct ParallelDownloadTests {
         let log = root.appendingPathComponent("requests")
         server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         server.arguments = ["-u", "-c", """
-        import sys, time
+        import sys, time, threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         total = 16 * 1024 * 1024
         block = bytes(range(256)) * 64
+        release = threading.Event()
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 requested = self.headers.get('Range', '')
@@ -28,12 +29,16 @@ struct ParallelDownloadTests {
                 self.end_headers()
                 with open(sys.argv[1], 'a') as log:
                     log.write(requested + '\\n')
+                if start == 14000123 and end == 14065658:
+                    release.set()
                 try:
                     for offset in range(start, end + 1, len(block)):
                         size = min(len(block), end + 1 - offset)
                         rotated = offset % 256
                         self.wfile.write((block[rotated:] + block[:rotated])[:size])
                         self.wfile.flush()
+                        if requested != 'bytes=0-0' and start != 5242999:
+                            release.wait(timeout=15)
                         if requested != 'bytes=0-0': time.sleep(0.005)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
@@ -206,7 +211,7 @@ struct ParallelDownloadTests {
         let changed = Data((0..<32768).flatMap { _ in (0...255).reversed().map(UInt8.init) })
         var times: [String: TimeInterval] = [:]
 
-        for endpoint in ["full", "single", "resume", "legacy", "legacy-2", "cap-1", "cap-2", "cap-8",
+        for endpoint in ["full", "single", "resume", "legacy", "legacy-2", "cap-1", "cap-2", "cap-8", "cap-hdd",
                          "fallback", "changed", "bad-range", "no-validator", "cancel"] {
             let directory = root.appendingPathComponent(endpoint)
             let state = directory.appendingPathComponent("state")
@@ -235,13 +240,23 @@ struct ParallelDownloadTests {
                 first.setPerformance(DownloadPerformance(connections: 1))
             } else if endpoint == "cap-8" {
                 first.setPerformance(DownloadPerformance(connections: 8))
+            } else if endpoint == "cap-hdd" {
+                first.detectDiskMedia = { _, _ in .init(physicalDisks: ["test-disk"], isHDD: true) }
+                first.setPerformance(DownloadPerformance(connections: 16))
+                var settings = first.networkSettings
+                settings.hddConnectionLimit = 8
+                first.setNetworkSettings(settings)
             }
-            let started = Date()
+            var started = Date()
             if endpoint.hasPrefix("legacy") {
                 #expect(first.items[0].received == 4 * 32_768)
                 #expect(first.items[0].sharedStorage == nil)
                 first.availableDiskSpace = { _ in Int64(original.count) }
                 first.resume(first.items[0].id)
+                for _ in 0..<500 {
+                    if first.items[0].status == .paused { break }
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
                 #expect(first.items[0].status == .paused)
                 #expect(first.items[0].error?.contains("磁盘空间不足") == true)
                 first.availableDiskSpace = { _ in Int64(original.count * 2 - 4 * 32_768) }
@@ -258,6 +273,7 @@ struct ParallelDownloadTests {
                     #expect(first.items[0].error?.contains("磁盘空间不足") == true)
                     #expect(first.items[0].segments == nil)
                     first.availableDiskSpace = { _ in Int64(original.count) }
+                    started = Date()
                     first.resume(first.items[0].id)
                 }
             }
@@ -320,7 +336,7 @@ struct ParallelDownloadTests {
         let peak = full.compactMap { Int($0.split(separator: " ").last ?? "") }.max()
         #expect(peak == 4)
         #expect(full.filter { $0.contains("bytes=") && !$0.contains("bytes=0-0 ") }.count == 4)
-        for (endpoint, limit) in [("cap-1", 1), ("cap-2", 2), ("cap-8", 8), ("legacy-2", 2)] {
+        for (endpoint, limit) in [("cap-1", 1), ("cap-2", 2), ("cap-8", 8), ("cap-hdd", 8), ("legacy-2", 2)] {
             let requests = lines.filter { $0.hasPrefix("/\(endpoint) ") && !$0.contains("bytes=0-0 ") }
             let measured = try #require(requests.compactMap { Int($0.split(separator: " ").last ?? "") }.max())
             #expect(measured <= limit, "\(endpoint): peak \(measured)")
@@ -363,6 +379,44 @@ struct ParallelDownloadTests {
         #expect(result.connections == 512)
         #expect(result.directConnections == 512)
         #expect(result.providerConnections == ["quark": 512, "uc": 32])
+    }
+
+    @Test
+    func diskMediaOverrideAndUnknownDetection() {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        #expect(!DiskMediaDetector.treatsAsHDD(missing, mode: .ssd))
+        #expect(DiskMediaDetector.treatsAsHDD(missing, mode: .hdd))
+        #expect(DiskMediaDetector.treatsAsHDD(missing, mode: .auto))
+    }
+
+    @Test
+    func diskIdentityGroupsPhysicalStoresConservatively() {
+        let stores: [[String: Any]] = [
+            ["APFSPhysicalStore": "disk0s2"], ["APFSPhysicalStore": "disk0s3"],
+            ["APFSPhysicalStore": "disk2s1"]
+        ]
+        let properties: [String: Any] = [
+            "FilesystemName": "APFS", "BusProtocol": "USB", "APFSPhysicalStores": stores
+        ]
+        #expect(DiskMediaDetector.physicalDisks(in: properties) == ["disk0", "disk2"])
+        #expect(DiskMediaDetector.physicalDisks(in: [
+            "FilesystemName": "APFS", "BusProtocol": "USB", "ParentWholeDisk": "disk8"
+        ]) == nil)
+        #expect(DiskMediaDetector.physicalDisks(in: [
+            "BusProtocol": "Disk Image", "ParentWholeDisk": "disk8"
+        ]) == nil)
+        #expect(DiskMediaDetector.physicalDisks(in: [
+            "BusProtocol": "USB", "APFSPhysicalStores": [["APFSPhysicalStore": "disk0s1"], [:]]
+        ]) == nil)
+        #expect(DiskMediaDetector.physicalDisks(in: [
+            "BusProtocol": "USB", "APFSPhysicalStores": ["invalid"], "ParentWholeDisk": "disk0"
+        ]) == nil)
+        #expect(DiskMediaDetector.physicalDisks(in: [
+            "BusProtocol": "USB", "APFSPhysicalStores": [["APFSPhysicalStore": "disk0s"]]
+        ]) == nil)
+        #expect(DiskMediaDetector.physicalDisks(in: [
+            "BusProtocol": "USB", "ParentWholeDisk": "disk7"
+        ]) == ["disk7"])
     }
 
     @Test @MainActor

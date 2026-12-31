@@ -221,6 +221,7 @@ struct DownloadManagerTests {
         manager.setNetworkSettings(settings)
         #expect(manager.add("https://queue.example.test/\(keys[1])"))
         let second = try #require(manager.items.first?.id)
+        _ = try await waitFor(manager, id: second) { $0.status == .downloading }
         #expect(sessionsCreated == 2)
 
         settings.simultaneousTasks = 0
@@ -280,7 +281,7 @@ struct DownloadManagerTests {
             #expect(manager.add("https://queue.example.test/\(key)"))
             ids.append(try #require(manager.items.first?.id))
         }
-        #expect(manager.items.first { $0.id == ids[0] }?.status == .downloading)
+        _ = try await waitFor(manager, id: ids[0]) { $0.status == .downloading }
         #expect(manager.items.first { $0.id == ids[1] }?.status == .queued)
         #expect(manager.items.first { $0.id == ids[2] }?.status == .queued)
         manager.pause(ids[2])
@@ -306,6 +307,113 @@ struct DownloadManagerTests {
         QueuedDownloadMockProtocol.finish(keys[1])
         QueuedDownloadMockProtocol.finish(keys[2])
         for id in ids {
+            let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+            #expect(item.status == .completed)
+        }
+    }
+
+    @Test @MainActor
+    func mechanicalDiskTasksWaitForSameDiskAndResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let diskA = root.appendingPathComponent("a")
+        let diskB = root.appendingPathComponent("b")
+        try FileManager.default.createDirectory(at: diskA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: diskB, withIntermediateDirectories: true)
+        let keys = (0..<3).map { _ in UUID().uuidString }
+        defer {
+            QueuedDownloadMockProtocol.clear(keys)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        manager.detectDiskMedia = { directory, _ in
+            .init(physicalDisks: [directory.lastPathComponent], isHDD: true)
+        }
+        manager.downloadSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [QueuedDownloadMockProtocol.self]
+            return configuration
+        }
+        manager.directory = diskA
+        #expect(manager.add("https://queue.example.test/\(keys[0])"))
+        let first = try #require(manager.items.first?.id)
+        #expect(manager.add("https://queue.example.test/\(keys[1])"))
+        let second = try #require(manager.items.first?.id)
+        manager.directory = diskB
+        #expect(manager.add("https://queue.example.test/\(keys[2])"))
+        let third = try #require(manager.items.first?.id)
+        _ = try await waitFor(manager, id: first) { $0.status == .downloading }
+        _ = try await waitFor(manager, id: third) { $0.status == .downloading }
+        #expect(manager.items.first { $0.id == second }?.status == .queued)
+        #expect(QueuedDownloadMockProtocol.startCount(keys[1]) == 0)
+        for key in [keys[0], keys[2]] {
+            for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) == 0 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(QueuedDownloadMockProtocol.startCount(key) == 1)
+        }
+        QueuedDownloadMockProtocol.finish(keys[0])
+        _ = try await waitFor(manager, id: second) { $0.status == .downloading }
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[1]) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        manager.pause(second)
+        _ = try await waitFor(manager, id: second) { $0.status == .paused }
+        manager.resume(second)
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[1]) < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(QueuedDownloadMockProtocol.startCount(keys[1]) == 2)
+        QueuedDownloadMockProtocol.finish(keys[1])
+        QueuedDownloadMockProtocol.finish(keys[2])
+        for id in [first, second, third] {
+            let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+            #expect(item.status == .completed)
+        }
+    }
+
+    @Test @MainActor
+    func unknownMechanicalDiskBlocksOtherDisksUntilFinished() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let keys = (0..<2).map { _ in UUID().uuidString }
+        defer {
+            QueuedDownloadMockProtocol.clear(keys)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        manager.detectDiskMedia = { directory, _ in
+            directory.lastPathComponent == "unknown"
+                ? .init(physicalDisks: nil, isHDD: true)
+                : .init(physicalDisks: ["other"], isHDD: false)
+        }
+        manager.downloadSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [QueuedDownloadMockProtocol.self]
+            return configuration
+        }
+        let unknown = root.appendingPathComponent("unknown")
+        try FileManager.default.createDirectory(at: unknown, withIntermediateDirectories: true)
+        manager.directory = unknown
+        #expect(manager.add("https://queue.example.test/\(keys[0])"))
+        let first = try #require(manager.items.first?.id)
+        manager.directory = root
+        #expect(manager.add("https://queue.example.test/\(keys[1])"))
+        let second = try #require(manager.items.first?.id)
+        _ = try await waitFor(manager, id: first) { $0.status == .downloading }
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[0]) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(QueuedDownloadMockProtocol.startCount(keys[0]) == 1)
+        #expect(manager.items.first { $0.id == second }?.status == .queued)
+        #expect(QueuedDownloadMockProtocol.startCount(keys[1]) == 0)
+        QueuedDownloadMockProtocol.finish(keys[0])
+        _ = try await waitFor(manager, id: second) { $0.status == .downloading }
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(keys[1]) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(QueuedDownloadMockProtocol.startCount(keys[1]) == 1)
+        QueuedDownloadMockProtocol.finish(keys[1])
+        for id in [first, second] {
             let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
             #expect(item.status == .completed)
         }
@@ -664,7 +772,7 @@ struct DownloadManagerTests {
 
         #expect(manager.add("http://127.0.0.1:\(port)/slow"))
         let active = try #require(manager.items.first { $0.url.lastPathComponent == "slow" })
-        #expect(active.status == .downloading)
+        _ = try await waitFor(manager, id: active.id) { $0.status == .downloading }
         manager.clearCompleted()
         #expect(Set(manager.items.map(\.id)) == Set([failure.id, active.id]))
         #expect(manager.items.first { $0.id == active.id }?.status == .downloading)

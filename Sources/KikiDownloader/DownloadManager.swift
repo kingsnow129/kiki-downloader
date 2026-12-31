@@ -276,6 +276,16 @@ final class DownloadManager: NSObject, ObservableObject {
     private var retryCounts: [UUID: Int] = [:]
     private var cloudLinkRefreshes: [UUID: Int] = [:]
     private var queueDrainScheduled = false
+    private struct DiskReservation {
+        let media: DiskMediaDetector.Result
+        let connectionLimit: Int?
+    }
+    private static let diskDetectionQueue = DispatchQueue(label: "kiki.disk-detection", qos: .utility)
+    private var diskDetectionGeneration = 0
+    private var pendingDiskDetections: [UUID: Int] = [:]
+    private var queuedDiskMedia: [UUID: DiskMediaDetector.Result] = [:]
+    private var diskReservations: [UUID: DiskReservation] = [:]
+    var detectDiskMedia: (URL, DiskMediaMode) -> DiskMediaDetector.Result = DiskMediaDetector.detect
     var retryDelay: TimeInterval = 180
     var rateLimitBaseDelay: TimeInterval = 180
     var downloadSessionConfiguration: () -> URLSessionConfiguration = {
@@ -559,6 +569,8 @@ final class DownloadManager: NSObject, ObservableObject {
             diskMedia = mode
             UserDefaults.standard.set(mode.rawValue, forKey: "kiki.diskMedia")
             performanceError = nil
+            invalidateQueuedDiskMedia()
+            drainDownloadQueue()
         } catch {
             performanceError = "无法保存磁盘类型设置：\(error.localizedDescription)"
         }
@@ -961,15 +973,57 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func drainDownloadQueue() {
         guard !isPreparingToQuit, storageAvailable else { return }
+        let active = items.filter { [.downloading, .pausing, .cancelling, .finishing].contains($0.status) }
+        let activeIDs = Set(active.map(\.id))
+        if diskReservations.keys.contains(where: { !activeIDs.contains($0) }) {
+            diskReservations = diskReservations.filter { activeIDs.contains($0.key) }
+            invalidateQueuedDiskMedia()
+        }
         while items.filter({ [.downloading, .pausing, .cancelling, .finishing].contains($0.status) }).count
-                < networkSettings.simultaneousTasks,
-              let index = items.indices.reversed().first(where: { items[$0].status == .queued }) {
+                < networkSettings.simultaneousTasks {
+            for item in items.reversed() where item.status == .queued
+                && queuedDiskMedia[item.id] == nil && pendingDiskDetections[item.id] == nil {
+                let id = item.id
+                let directory = item.directory
+                let mode = diskMedia
+                let generation = diskDetectionGeneration
+                let detect = detectDiskMedia
+                pendingDiskDetections[id] = generation
+                Self.diskDetectionQueue.async { [weak self] in
+                    let media = detect(directory, mode)
+                    DispatchQueue.main.async {
+                        guard let self, self.pendingDiskDetections[id] == generation else { return }
+                        self.pendingDiskDetections[id] = nil
+                        guard self.diskDetectionGeneration == generation,
+                              self.items.contains(where: { $0.id == id && $0.status == .queued }) else { return }
+                        self.queuedDiskMedia[id] = media
+                        self.drainDownloadQueue()
+                    }
+                }
+            }
+            guard let index = items.indices.reversed().first(where: { index in
+                guard items[index].status == .queued, let media = queuedDiskMedia[items[index].id] else {
+                    return false
+                }
+                return !diskReservations.values.contains { reservation in
+                    guard media.isHDD || reservation.media.isHDD else { return false }
+                    // Unknown devices may overlap any active mechanical disk.
+                    guard let left = media.physicalDisks, let right = reservation.media.physicalDisks else {
+                        return true
+                    }
+                    return !left.isDisjoint(with: right)
+                }
+            }), let media = queuedDiskMedia[items[index].id] else { return }
             let id = items[index].id
             let recoverMissingCopy = items[index].recoverMissingCopyOnStart == true
+            diskReservations[id] = DiskReservation(media: media,
+                                                   connectionLimit: media.isHDD ? networkSettings.hddConnectionLimit : nil)
+            queuedDiskMedia[id] = nil
             items[index].status = .downloading
             guard saveOrReport() else {
                 items[index].status = .paused
                 items[index].error = "无法保存任务记录，已停止下载。"
+                diskReservations[id] = nil
                 return
             }
             if recoverMissingCopy {
@@ -980,6 +1034,19 @@ final class DownloadManager: NSObject, ObservableObject {
                 start(id)
             }
         }
+    }
+
+    private func invalidateQueuedDiskMedia() {
+        diskDetectionGeneration += 1
+        pendingDiskDetections.removeAll()
+        queuedDiskMedia.removeAll()
+    }
+
+    private func diskConnectionLimit(for item: DownloadItem, requested: Int) throws -> Int {
+        guard let reservation = diskReservations[item.id] else {
+            throw DownloadPerformanceError.diskReservationUnavailable
+        }
+        return min(requested, reservation.connectionLimit ?? requested)
     }
 
     @discardableResult
@@ -1999,7 +2066,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let providerLimit = item.providerConnectionLimit ?? Int.max
         guard providerLimit > 0 else { throw DownloadPerformanceError.invalidProviderLimit }
         let provider = item.isCloudTask ? item.cloud : nil
-        let requested = connectionLimit(for: provider)
+        let requested = try diskConnectionLimit(for: item, requested: connectionLimit(for: provider))
         let limit = try effectiveConnectionLimit(min(requested, providerLimit),
                                                  provider: provider, urls: urls)
         let transfer = ParallelTransfer(item: item, segments: segments, validator: validator,
@@ -2403,7 +2470,8 @@ extension DownloadManager: URLSessionDataDelegate {
                         urls: [self.items[index].url, finalURL].compactMap { $0 }
                     )
                     let provider = isCloud ? self.items[index].cloud : nil
-                    let limit = min(self.connectionLimit(for: provider), providerLimit)
+                    let limit = try self.diskConnectionLimit(for: self.items[index],
+                                                            requested: min(self.connectionLimit(for: provider), providerLimit))
                     if isCloud {
                         self.items[index].providerConnectionLimit = providerLimit == Int.max ? nil : providerLimit
                     }
