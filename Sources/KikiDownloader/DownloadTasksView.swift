@@ -84,6 +84,29 @@ private struct PlaybackSelection: Identifiable {
     let id: UUID
 }
 
+private struct TaskSpeedSparkline: View {
+    let values: [Int64]
+
+    var body: some View {
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let maxValue = max(values.max() ?? 1, 1)
+            let points = values.enumerated().map { index, value in
+                let x = values.count <= 1
+                    ? size.width
+                    : CGFloat(index) * size.width / CGFloat(max(values.count - 1, 1))
+                let y = size.height - CGFloat(value) / CGFloat(maxValue) * size.height
+                return CGPoint(x: x, y: y)
+            }
+            guard points.count > 1 else { return }
+            var path = Path()
+            path.move(to: points[0])
+            for point in points.dropFirst() { path.addLine(to: point) }
+            context.stroke(path, with: .color(.accentColor), lineWidth: 1.5)
+        }
+    }
+}
+
 @MainActor
 private final class DownloadTasksState: ObservableObject {
     @Published var filter = DownloadTaskFilter.all
@@ -91,6 +114,7 @@ private final class DownloadTasksState: ObservableObject {
     @Published var collapsedProviders: Set<String> = []
     @Published var collapsedFolders: Set<TaskFolder> = []
     @Published var speeds = DownloadSpeedSamples()
+    @Published var speedHistory: [Int64] = []
     @Published var openError: String?
     @Published var playback: PlaybackSelection?
 }
@@ -103,7 +127,13 @@ struct DownloadTasksView: View {
         let visible = manager.items.filter { state.filter.matches($0.status) }
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
-                PageHeading(title: "任务", subtitle: "右键管理任务，按住 ⌘ 或 Shift 可多选。 · 文件需下载部分才可播放")
+                PageHeading(title: "任务", subtitle: "右键任务行可单独暂停 / 恢复 / 取消 / 删除并移除")
+                HStack {
+                    Text("文件需下载部分才可播放")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                }
                 HStack {
                     ForEach(DownloadTaskFilter.allCases, id: \.self) { tab in
                         Button {
@@ -128,6 +158,30 @@ struct DownloadTasksView: View {
                     Text("共 \(visible.count) 条")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    let pendingCount = manager.items.filter { $0.status == .paused || $0.status == .cancelled || $0.status == .failed }.count
+                    if pendingCount > 0 {
+                        Button {
+                            state.filter = .active
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.caption)
+                                Text("未完成")
+                                    .font(.caption.weight(.semibold))
+                                Text("\(pendingCount)")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor, in: Capsule())
+                            }
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 toolbar
             }
@@ -135,9 +189,11 @@ struct DownloadTasksView: View {
             Divider()
             if visible.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "tray.and.arrow.down").font(.system(size: 34, weight: .light))
-                        .foregroundStyle(.secondary)
-                    Text(manager.items.isEmpty ? "暂无下载任务" : "此分类暂无任务").font(.headline)
+                    Image(systemName: "tray.and.arrow.down")
+                        .font(.system(size: 46, weight: .light))
+                        .foregroundStyle(Color.accentColor.opacity(0.65))
+                    Text(manager.items.isEmpty ? "还没有任务" : "此分类暂无任务")
+                        .font(.callout.weight(.semibold))
                     if manager.items.isEmpty {
                         Text("在「下载」页添加文件后，任务会出现在这里。")
                             .font(.callout).foregroundStyle(.secondary)
@@ -155,6 +211,9 @@ struct DownloadTasksView: View {
             state.speeds = DownloadSpeedSamples()
             while !Task.isCancelled && manager.items.contains(where: { $0.status == .downloading }) {
                 state.speeds.sample(manager.items, at: ProcessInfo.processInfo.systemUptime)
+                let speed = state.speeds.rates.values.reduce(Int64(0), +)
+                state.speedHistory.append(speed)
+                if state.speedHistory.count > 60 { state.speedHistory.removeFirst(state.speedHistory.count - 60) }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
@@ -200,6 +259,9 @@ struct DownloadTasksView: View {
                 Text(percent.formatted(.number.precision(.fractionLength(1))) + "%")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .frame(width: 44)
+                Divider().frame(height: 16)
+                TaskSpeedSparkline(values: state.speedHistory)
+                    .frame(width: 160, height: 28)
             }
             .padding(.horizontal, 20)
             .frame(height: 52)
@@ -223,7 +285,11 @@ struct DownloadTasksView: View {
             }
             .disabled(running.isEmpty && paused.isEmpty)
             .help("作用于所有分类，不限于当前选中的任务。")
-            Button("清空已完成") { manager.clearCompleted() }
+            Button {
+                manager.clearCompleted()
+            } label: {
+                Label("清空已完成", systemImage: "trash")
+            }
                 .disabled(!manager.canClearCompleted)
                 .help("只移除无需清理网盘副本的已完成记录，不删除文件。")
             Spacer()

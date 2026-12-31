@@ -209,6 +209,14 @@ final class SharedParallelStorage {
     }
 
     private static func batchLimit(for directory: URL) -> Int {
+        if let raw = UserDefaults.standard.string(forKey: "kiki.diskMedia"),
+           let mode = DiskMediaMode(rawValue: raw) {
+            switch mode {
+            case .ssd: return 4 * 1024 * 1024
+            case .hdd: return 16 * 1024 * 1024
+            case .auto: break
+            }
+        }
         do {
             let values = try directory.resourceValues(forKeys: [.volumeIsLocalKey])
             guard values.volumeIsLocal == true else {

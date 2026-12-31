@@ -5,7 +5,7 @@ struct CloudShareDirectory: Codable, Identifiable, Equatable {
     let id: String
     let name: String
 
-    static let root = CloudShareDirectory(id: "0", name: "分享根目录")
+    static let root = CloudShareDirectory(id: "0", name: "根目录")
 }
 
 struct CloudFavoriteTarget: Codable {

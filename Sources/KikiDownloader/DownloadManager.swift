@@ -253,6 +253,8 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var directoryError: String?
     @Published private(set) var performance = DownloadPerformance()
     @Published private(set) var performanceError: String?
+    @Published private(set) var diskMedia = DiskMediaMode.auto
+    @Published private(set) var networkSettings = NetworkDownloadSettings()
     @Published private(set) var isPreparingToQuit = false
 
     private let stateDirectory: URL
@@ -269,13 +271,25 @@ final class DownloadManager: NSObject, ObservableObject {
     private var cloudLinkRefreshes: [UUID: Int] = [:]
     var retryDelay: TimeInterval = 180
     var rateLimitBaseDelay: TimeInterval = 180
-    var downloadSessionConfiguration: () -> URLSessionConfiguration = { .default }
+    var downloadSessionConfiguration: () -> URLSessionConfiguration = {
+        let configuration = URLSessionConfiguration.default
+        if UserDefaults.standard.object(forKey: "kiki.followSystemProxy") as? Bool == false {
+            configuration.connectionProxyDictionary = [:]
+        }
+        return configuration
+    }
     var cloudAccountLookup: (@MainActor (String) -> CloudAccount?)?
     var selectedCloudAccount: (@MainActor (CloudProvider) -> CloudAccount?)?
     var cloudServiceFactory: (CloudAccount) throws -> any CloudDownloadService = {
         try CloudProviders.service(account: $0)
     }
-    var shareSessionConfiguration: () -> URLSessionConfiguration = { .ephemeral }
+    var shareSessionConfiguration: () -> URLSessionConfiguration = {
+        let configuration = URLSessionConfiguration.ephemeral
+        if UserDefaults.standard.object(forKey: "kiki.followSystemProxy") as? Bool == false {
+            configuration.connectionProxyDictionary = [:]
+        }
+        return configuration
+    }
     var availableDiskSpace: (URL) throws -> Int64 = { directory in
         let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
         guard let free = attributes[.systemFreeSize] as? NSNumber, free.int64Value >= 0 else {
@@ -309,6 +323,8 @@ final class DownloadManager: NSObject, ObservableObject {
         load()
         loadDirectory()
         loadPerformance()
+        loadDiskMedia()
+        loadNetworkSettings()
     }
 
     func add(_ input: String) -> Bool {
@@ -450,6 +466,29 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private var directorySettingsURL: URL { stateDirectory.appendingPathComponent("download-directory.json") }
     private var performanceSettingsURL: URL { stateDirectory.appendingPathComponent("download-performance.json") }
+    private var diskMediaSettingsURL: URL { stateDirectory.appendingPathComponent("disk-media.json") }
+    private var networkSettingsURL: URL { stateDirectory.appendingPathComponent("network-download-settings.json") }
+
+    func connectionLimit(for provider: CloudProvider?) -> Int {
+        if let provider {
+            return performance.providerConnections?[provider.rawValue]
+                ?? performance.connections
+        }
+        return performance.directConnections ?? performance.connections
+    }
+
+    func setConnectionLimit(_ limit: Int, for provider: CloudProvider?) {
+        guard limit >= 1, limit <= performance.tier.ceiling else { return }
+        var value = performance
+        if let provider {
+            var providers = value.providerConnections ?? [:]
+            providers[provider.rawValue] = limit
+            value.providerConnections = providers
+        } else {
+            value.directConnections = limit
+        }
+        setPerformance(value)
+    }
 
     func setPerformance(_ value: DownloadPerformance) {
         do {
@@ -470,6 +509,58 @@ final class DownloadManager: NSObject, ObservableObject {
             performance = value
         } catch {
             performanceError = "无法读取下载并发设置：\(error.localizedDescription)。已使用默认设置。"
+        }
+    }
+
+    func setDiskMedia(_ mode: DiskMediaMode) {
+        do {
+            try JSONEncoder().encode(mode).write(to: diskMediaSettingsURL, options: .atomic)
+            diskMedia = mode
+            UserDefaults.standard.set(mode.rawValue, forKey: "kiki.diskMedia")
+            performanceError = nil
+        } catch {
+            performanceError = "无法保存磁盘类型设置：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadDiskMedia() {
+        guard FileManager.default.fileExists(atPath: diskMediaSettingsURL.path) else {
+            diskMedia = .auto
+            UserDefaults.standard.removeObject(forKey: "kiki.diskMedia")
+            return
+        }
+        do {
+            diskMedia = try JSONDecoder().decode(DiskMediaMode.self,
+                                                from: Data(contentsOf: diskMediaSettingsURL))
+            UserDefaults.standard.set(diskMedia.rawValue, forKey: "kiki.diskMedia")
+        } catch {
+            diskMedia = .auto
+            UserDefaults.standard.removeObject(forKey: "kiki.diskMedia")
+        }
+    }
+
+    func setNetworkSettings(_ value: NetworkDownloadSettings) {
+        do {
+            guard value.isValid else { throw DownloadPerformanceError.invalidSettings }
+            try JSONEncoder().encode(value).write(to: networkSettingsURL, options: .atomic)
+            networkSettings = value
+            UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
+            performanceError = nil
+        } catch {
+            performanceError = "无法保存网络下载设置：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadNetworkSettings() {
+        guard FileManager.default.fileExists(atPath: networkSettingsURL.path) else { return }
+        do {
+            let value = try JSONDecoder().decode(NetworkDownloadSettings.self,
+                                                 from: Data(contentsOf: networkSettingsURL))
+            guard value.isValid else { throw DownloadPerformanceError.invalidSettings }
+            networkSettings = value
+            UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
+        } catch {
+            networkSettings = NetworkDownloadSettings()
         }
     }
 
@@ -1541,7 +1632,8 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].providerConnectionLimit = nil
         }
         items[index].url = url
-        let limit = try effectiveConnectionLimit(performance.connections, provider: items[index].cloud, urls: [url])
+        let limit = try effectiveConnectionLimit(connectionLimit(for: items[index].cloud),
+                                                 provider: items[index].cloud, urls: [url])
         let partial = try partialSize(items[index].partialURL)
         let shouldProbe = items[index].segments == nil && partial == 0 && limit > 1
         if shouldProbe { items[index].parallelDisabled = false }
@@ -1582,6 +1674,13 @@ final class DownloadManager: NSObject, ObservableObject {
     private func start(_ id: UUID, skipProbe: Bool = false, cloudCookies: CloudCookieJar? = nil,
                        usedAlternateLink: Bool = false, requestURL: URL? = nil, usedCachedLink: Bool = false) {
         guard let index = index(for: id) else { return }
+        let activeCount = items.filter { $0.status == .downloading }.count
+        if activeCount >= networkSettings.simultaneousTasks {
+            items[index].status = .paused
+            items[index].notice = "同时下载任务数已达上限，请继续其他任务后再恢复。"
+            _ = saveOrReport()
+            return
+        }
         do {
             if items[index].parallelDisabled == true, items[index].sharedStorage == true {
                 try removePartial(items[index].partialURL)
@@ -1808,8 +1907,10 @@ final class DownloadManager: NSObject, ObservableObject {
         let urls = [item.url, item.validatorURL, requestURL].compactMap { $0 }
         let providerLimit = item.providerConnectionLimit ?? Int.max
         guard providerLimit > 0 else { throw DownloadPerformanceError.invalidProviderLimit }
-        let limit = try effectiveConnectionLimit(min(performance.connections, providerLimit),
-                                                 provider: item.isCloudTask ? item.cloud : nil, urls: urls)
+        let provider = item.isCloudTask ? item.cloud : nil
+        let requested = connectionLimit(for: provider)
+        let limit = try effectiveConnectionLimit(min(requested, providerLimit),
+                                                 provider: provider, urls: urls)
         let transfer = ParallelTransfer(item: item, segments: segments, validator: validator,
                                         configuration: item.isCloudTask ? shareSessionConfiguration() : downloadSessionConfiguration(),
                                         cloudCookies: cloudCookies, requestURL: requestURL, usedCachedLink: usedCachedLink,
@@ -2208,7 +2309,8 @@ extension DownloadManager: URLSessionDataDelegate {
                         transfer.providerConnectionLimit, provider: isCloud ? self.items[index].cloud : nil,
                         urls: [self.items[index].url, finalURL].compactMap { $0 }
                     )
-                    let limit = min(self.performance.connections, providerLimit)
+                    let provider = isCloud ? self.items[index].cloud : nil
+                    let limit = min(self.connectionLimit(for: provider), providerLimit)
                     if isCloud {
                         self.items[index].providerConnectionLimit = providerLimit == Int.max ? nil : providerLimit
                     }

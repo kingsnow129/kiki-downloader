@@ -1,5 +1,7 @@
 import AppKit
 import SwiftUI
+import Vision
+import UniformTypeIdentifiers
 
 private enum SidebarSection: Hashable {
     case downloads, tasks, accounts, diagnostics, settings
@@ -93,9 +95,226 @@ private struct AppTipCarousel: View {
     }
 }
 
+private struct QRScannerSheet: View {
+    @ObservedObject var share: CloudShareViewState
+
+    var body: some View {
+        let content = VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("识别二维码")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    share.showingQRScanner = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
+                    .foregroundStyle(Color.secondary.opacity(0.45))
+                    .background(
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+
+                if let image = share.qrImage {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(12)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 30, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("拖入图片，或按 ⌘+V 粘贴")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("支持 PNG / JPG / BMP / GIF / WebP")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(height: 220)
+            .onDrop(of: [UTType.image.identifier, UTType.fileURL.identifier], isTargeted: nil) { providers in
+                loadDroppedImage(providers)
+                return true
+            }
+
+            if let error = share.qrError {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+
+            HStack {
+                Button("选择图片…") { chooseQRImage() }
+                    .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
+                Button("粘贴") { pasteQRImage() }
+                    .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
+                    .keyboardShortcut("v", modifiers: .command)
+                Spacer()
+                Button("识别") { recognizeQRImage() }
+                    .disabled(share.qrImage == nil)
+                    .buttonStyle(DownloadPrimaryButtonStyle(height: 32, minWidth: 76))
+            }
+        }
+        let panel = content.padding(20)
+        return panel.frame(width: 390)
+    }
+
+    private func chooseQRImage() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .gif, .bmp, .tiff, .pdf]
+        guard panel.runModal() == .OK, let url = panel.url,
+              let image = NSImage(contentsOf: url) else { return }
+        share.qrImage = image
+        share.qrError = nil
+    }
+
+    private func pasteQRImage() {
+        if let image = NSPasteboard.general.readObjects(forClasses: [NSImage.self], options: nil)?.first as? NSImage {
+            share.qrImage = image
+            share.qrError = nil
+        } else {
+            share.qrError = "剪贴板中没有图片。"
+        }
+    }
+
+    private func loadDroppedImage(_ providers: [NSItemProvider]) {
+        guard let provider = providers.first else {
+            share.qrError = "拖入的不是可读取的图片。"
+            return
+        }
+        if provider.canLoadObject(ofClass: NSImage.self) {
+            _ = provider.loadObject(ofClass: NSImage.self) { image, _ in
+                if let image = image as? NSImage {
+                    Task { @MainActor in
+                        share.qrImage = image
+                        share.qrError = nil
+                    }
+                }
+            }
+            return
+        }
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+            guard let url, let image = NSImage(contentsOf: url) else { return }
+            Task { @MainActor in
+                share.qrImage = image
+                share.qrError = nil
+            }
+        }
+    }
+
+    private func recognizeQRImage() {
+        guard let cgImage = share.qrImage?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            share.qrError = "无法读取图片内容。"
+            return
+        }
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+            let payload = request.results?
+                .compactMap { $0.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            guard let payload else {
+                share.qrError = "没有识别到二维码，请换一张更清晰的图片。"
+                return
+            }
+            share.shareInput = payload
+            share.shareError = nil
+            share.shareNotice = nil
+            share.showingQRScanner = false
+        } catch {
+            share.qrError = "识别失败：\(error.localizedDescription)"
+        }
+    }
+}
+
 @MainActor
 private final class ShareLinkClearButtonState: ObservableObject {
     @Published var hovering = false
+}
+
+private struct SearchOutsideClickMonitor: NSViewRepresentable {
+    let isExpanded: Binding<Bool>
+    let filter: Binding<String>
+    let onOutside: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isExpanded: isExpanded, filter: filter, onOutside: onOutside)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.view = view
+        context.coordinator.install()
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        context.coordinator.isExpanded = isExpanded
+        context.coordinator.filter = filter
+        context.coordinator.onOutside = onOutside
+    }
+
+    final class Coordinator {
+        var isExpanded: Binding<Bool>
+        var filter: Binding<String>
+        var onOutside: () -> Void
+        weak var view: NSView?
+        private var monitor: Any?
+
+        init(isExpanded: Binding<Bool>, filter: Binding<String>, onOutside: @escaping () -> Void) {
+            self.isExpanded = isExpanded
+            self.filter = filter
+            self.onOutside = onOutside
+        }
+
+        deinit {
+            remove()
+        }
+
+        func install() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                self?.handle(event)
+                return event
+            }
+        }
+
+        func remove() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private func handle(_ event: NSEvent) {
+            guard isExpanded.wrappedValue, filter.wrappedValue.isEmpty,
+                  let view, let window = view.window else { return }
+            let viewRect = view.convert(view.bounds, to: nil)
+            let screenRect = window.convertToScreen(viewRect)
+            let locationInScreen = window.convertPoint(toScreen: event.locationInWindow)
+            guard !screenRect.contains(locationInScreen) else { return }
+            onOutside()
+            isExpanded.wrappedValue = false
+        }
+    }
 }
 
 private struct ShareLinkClearButton: View {
@@ -116,6 +335,29 @@ private struct ShareLinkClearButton: View {
         .onHover { hovering in
             state.hovering = hovering
         }
+    }
+}
+
+private struct DownloadEmptyState: View {
+    let icon: String
+    let title: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 46, weight: .light))
+                .foregroundStyle(Color.accentColor.opacity(0.65))
+                .symbolVariant(.none)
+            Text(title)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(Color.primary)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -145,6 +387,77 @@ private struct AppDialogView: View {
         }
         .padding(20)
         .frame(width: 430)
+    }
+}
+
+private struct ProviderAccountSelection: Identifiable {
+    let provider: CloudProvider
+    var id: String { provider.rawValue }
+}
+
+private struct ThreadSelection: Identifiable {
+    let provider: CloudProvider?
+    var id: String { provider?.rawValue ?? "direct" }
+    var title: String { provider?.title ?? "普通下载" }
+}
+
+private struct ThreadPresetWheel: View {
+    let presets: [Int]
+    let selection: Int
+    let onSelect: (Int) -> Void
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(nsColor: .textBackgroundColor).opacity(0.65))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                    }
+
+                HStack(spacing: 0) {
+                    ForEach(Array(presets.enumerated()), id: \.offset) { index, value in
+                        let selected = value == selection
+                        let distance = CGFloat(index - (presets.firstIndex(of: selection) ?? 0))
+                        let isSide = abs(distance) == 1
+                        Text("\(value)")
+                            .font(.system(size: selected ? 18 : (isSide ? 13 : 11),
+                                          weight: selected ? .semibold : .regular,
+                                          design: .rounded).monospacedDigit())
+                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                            .frame(width: selected ? 76 : 64, height: 54)
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 9)
+                                        .fill(Color(nsColor: .controlBackgroundColor))
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 9)
+                                                .stroke(Color.accentColor.opacity(0.55), lineWidth: 1)
+                                        }
+                                }
+                            }
+                            .scaleEffect(isSide ? 0.92 : (selected ? 1 : 0.78))
+                            .opacity(distance == 0 ? 1 : (abs(distance) == 1 ? 0.65 : 0.28))
+                            .contentShape(Rectangle())
+                            .onTapGesture { onSelect(value) }
+                    }
+                }
+            }
+            .frame(height: 64)
+            .clipped()
+            .gesture(
+                DragGesture()
+                    .onEnded { value in
+                        guard let index = presets.firstIndex(of: selection) else { return }
+                        if value.translation.width < -32, index < presets.count - 1 {
+                            onSelect(presets[index + 1])
+                        } else if value.translation.width > 32, index > 0 {
+                            onSelect(presets[index - 1])
+                        }
+                    }
+            )
+        }
     }
 }
 
@@ -188,6 +501,10 @@ private final class SidebarState: ObservableObject {
     @Published var downloadTab: DownloadTab = .direct
     @Published var dialog: AppDialog?
     @Published var toast: AppToast?
+    @Published var accountManager: ProviderAccountSelection?
+    @Published var loginOptions: ProviderAccountSelection?
+    @Published var diskMediaSheet = false
+    @Published var threadSelection: ThreadSelection?
 
     func showToast(_ message: String) {
         toast = AppToast(message: message)
@@ -201,7 +518,7 @@ private final class CloudShareViewState: ObservableObject {
     @Published var shareReference: CloudShareReference?
     @Published var shareToken: String?
     @Published var shareAccountID: String?
-    @Published var sharePath: [CloudShareDirectory] = []
+    @Published var sharePath: [CloudShareDirectory] = [.root]
     @Published var shareEntries: [CloudFileEntry] = []
     @Published var selectedEntries: Set<String> = []
     @Published var filter = ""
@@ -211,6 +528,10 @@ private final class CloudShareViewState: ObservableObject {
     @Published var shareLoading = false
     @Published var libraryPanel: ShareLibraryPanel?
     @Published var libraryError: String?
+    @Published var showingQRScanner = false
+    @Published var qrImage: NSImage?
+    @Published var qrError: String?
+    @Published var searchExpanded = false
     var shareClient: (any CloudShareService)?
     var shareRequest: Task<Void, Never>?
     var shareRequestID = UUID()
@@ -227,6 +548,7 @@ private final class CloudDriveViewState: ObservableObject {
     @Published var entries: [CloudFileEntry] = []
     @Published var selection: Set<String> = []
     @Published var filter = ""
+    @Published var searchExpanded = false
     @Published var error: String?
     @Published var loading = false
     var request: Task<Void, Never>?
@@ -235,14 +557,35 @@ private final class CloudDriveViewState: ObservableObject {
     var filteredEntries: [CloudFileEntry] { filterShareEntries(entries, query: filter) }
 }
 
+@MainActor
+private final class VLCSettingsStatus: ObservableObject {
+    @Published var ready = false
+    @Published var detail = "正在检测 VLC…"
+
+    func detect() {
+        do {
+            let bundle = try VLCLibrary.installedBundle()
+            let version = Bundle(url: bundle)?.infoDictionary?["CFBundleShortVersionString"] as? String
+            ready = true
+            detail = version.map { "已检测到官方 VLC \($0)" } ?? "已检测到官方 VLC"
+        } catch {
+            ready = false
+            detail = "未检测到可用的官方 VLC"
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var manager: DownloadManager
     @ObservedObject var cloudAccounts: CloudAccounts
     @ObservedObject var shareLibrary: CloudShareLibrary
     @Binding var appearance: AppAppearance
+    @FocusState private var shareSearchFocused: Bool
+    @FocusState private var driveSearchFocused: Bool
     @StateObject private var sidebar = SidebarState()
     @StateObject private var share = CloudShareViewState()
     @StateObject private var drive = CloudDriveViewState()
+    @StateObject private var vlcStatus = VLCSettingsStatus()
 
     var body: some View {
         NavigationSplitView {
@@ -366,10 +709,11 @@ struct ContentView: View {
                 share.shareToken = nil
                 share.shareAccountID = nil
                 share.shareClient = nil
-                share.sharePath = []
+                share.sharePath = [.root]
                 share.shareEntries = []
                 share.selectedEntries = []
                 share.filter = ""
+                share.searchExpanded = false
                 share.scrollTarget = nil
             }
             share.shareError = nil
@@ -380,14 +724,15 @@ struct ContentView: View {
             drive.entries = []
             drive.selection = []
             drive.filter = ""
+            drive.searchExpanded = false
             drive.error = nil
             if sidebar.downloadTab == .drive {
-                loadDriveDirectory([CloudShareDirectory(id: "0", name: "我的网盘")])
+                loadDriveDirectory([CloudShareDirectory(id: "0", name: "根目录")])
             }
         }
         .onChange(of: sidebar.downloadTab) { tab in
             if tab == .drive, drive.accountID == nil {
-                loadDriveDirectory([CloudShareDirectory(id: "0", name: "我的网盘")])
+                loadDriveDirectory([CloudShareDirectory(id: "0", name: "根目录")])
             }
         }
         .sheet(isPresented: $cloudAccounts.showingLogin, onDismiss: {
@@ -404,6 +749,24 @@ struct ContentView: View {
         }
         .sheet(item: $share.libraryPanel) { panel in
             shareLibrarySheet(panel)
+        }
+        .sheet(item: $sidebar.accountManager) { selection in
+            accountManagerSheet(selection.provider)
+        }
+        .sheet(item: $sidebar.loginOptions) { selection in
+            loginOptionsSheet(selection.provider)
+        }
+        .sheet(isPresented: $sidebar.diskMediaSheet) {
+            diskMediaSheet
+        }
+        .sheet(item: $sidebar.threadSelection) { selection in
+            threadSelectionSheet(selection)
+        }
+        .sheet(isPresented: $share.showingQRScanner, onDismiss: {
+            share.qrImage = nil
+            share.qrError = nil
+        }) {
+            QRScannerSheet(share: share)
         }
         .sheet(item: $sidebar.dialog) { dialog in
             AppDialogView(dialog: dialog) {
@@ -483,8 +846,6 @@ struct ContentView: View {
                         .foregroundStyle(.red)
                         .textSelection(.enabled)
                 }
-                Divider()
-                downloadDirectoryRow
             }
         }
     }
@@ -522,7 +883,7 @@ struct ContentView: View {
                                     share.shareToken = nil
                                     share.shareAccountID = nil
                                     share.shareClient = nil
-                                    share.sharePath = []
+                                    share.sharePath = [.root]
                                     share.shareEntries = []
                                     share.selectedEntries = []
                                     share.filter = ""
@@ -533,6 +894,17 @@ struct ContentView: View {
                                 .help("清空分享链接")
                             }
                         }
+                    Button {
+                        share.qrError = nil
+                        share.showingQRScanner = true
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 16, weight: .regular))
+                    }
+                    .frame(width: 36, height: 42)
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                    .help("识别二维码")
                     TextField("提取码", text: $share.sharePasscode)
                         .downloadField(width: 130)
                     Button("解析") { parseShare() }
@@ -558,8 +930,6 @@ struct ContentView: View {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.caption).foregroundStyle(.red).textSelection(.enabled)
                 }
-                Divider()
-                downloadDirectoryRow
             }
         }
     }
@@ -567,22 +937,15 @@ struct ContentView: View {
     private var shareBrowser: some View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Label("分享文件", systemImage: "folder")
-                        .font(.headline)
-                    Spacer(minLength: 8)
-                    if share.shareLoading, share.shareReference != nil {
-                        Text("正在处理…").font(.caption).foregroundStyle(.secondary)
-                        ProgressView().controlSize(.small)
-                    }
-                }
                 HStack(spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
                             ForEach(Array(share.sharePath.enumerated()), id: \.offset) { index, component in
                                 if index > 0 { Text("/").foregroundStyle(.secondary) }
                                 if index == share.sharePath.count - 1 {
-                                    Text(component.name).foregroundStyle(.secondary)
+                                    Label(component.name, systemImage: "folder")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
                                 } else {
                                     Button(component.name) {
                                         loadShareDirectory(Array(share.sharePath.prefix(index + 1)))
@@ -594,36 +957,108 @@ struct ContentView: View {
                         }
                         .font(.caption)
                     }
-                    TextField("搜索当前目录", text: $share.filter)
-                        .downloadField(width: 150, height: 32)
-                        .disabled(share.shareReference == nil || share.shareLoading)
-                    Button("收藏") { share.libraryError = nil; share.libraryPanel = .favorites }
+                    if share.searchExpanded || !share.filter.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass")
+                                                .font(.system(size: 13, weight: .regular))
+                                .foregroundStyle(.secondary)
+                            TextField("搜索当前目录", text: $share.filter)
+                                .textFieldStyle(.plain)
+                                .frame(width: 138)
+                                .focused($shareSearchFocused)
+                                .onChange(of: shareSearchFocused) { focused in
+                                    if !focused, share.filter.isEmpty {
+                                        share.searchExpanded = false
+                                    }
+                                }
+                                .onSubmit {
+                                    if share.filter.isEmpty { share.searchExpanded = false }
+                                }
+                        }
+                        .downloadField(width: 176, height: 32)
+                        .background {
+                            SearchOutsideClickMonitor(
+                                isExpanded: $share.searchExpanded,
+                                filter: $share.filter,
+                                onOutside: {
+                                    shareSearchFocused = false
+                                    share.searchExpanded = false
+                                }
+                            )
+                        }
+                        .onExitCommand {
+                            if share.filter.isEmpty { share.searchExpanded = false }
+                        }
+                    } else {
+                        Button {
+                            share.searchExpanded = true
+                            shareSearchFocused = true
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13, weight: .regular))
+                        }
+                        .frame(width: 32, height: 32)
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        share.libraryError = nil
+                        share.libraryPanel = .favorites
+                    } label: {
+                        Label("收藏", systemImage: "star")
+                    }
+                        .font(.system(size: 13))
                         .buttonStyle(DownloadSecondaryButtonStyle())
-                    Button("解析历史") { share.libraryError = nil; share.libraryPanel = .history }
+                    Button {
+                        share.libraryError = nil
+                        share.libraryPanel = .history
+                    } label: {
+                        Label("解析历史", systemImage: "clock.arrow.circlepath")
+                    }
+                        .font(.system(size: 13))
                         .buttonStyle(DownloadSecondaryButtonStyle())
-                    Button("上级") { loadShareDirectory(Array(share.sharePath.dropLast())) }
+                    Button {
+                        loadShareDirectory(Array(share.sharePath.dropLast()))
+                    } label: {
+                        Label("上级", systemImage: "arrow.up")
+                    }
+                        .font(.system(size: 13))
                         .disabled(share.sharePath.count <= 1 || share.shareLoading)
                         .buttonStyle(DownloadSecondaryButtonStyle())
-                    Button("刷新") { loadShareDirectory(share.sharePath, resetFilter: false) }
+                    Button {
+                        loadShareDirectory(share.sharePath, resetFilter: false)
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                        .font(.system(size: 13))
                         .disabled(share.shareReference == nil || share.shareLoading)
                         .buttonStyle(DownloadSecondaryButtonStyle())
                 }
                 if share.shareReference != nil {
                     shareSelectAllButton
                 }
-                Divider()
                 if share.shareLoading && share.shareReference == nil {
-                    ProgressView("正在读取分享…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    DownloadEmptyState(icon: "cloud",
+                                       title: "正在加载",
+                                       message: "正在读取分享目录…")
                 } else if share.shareReference == nil {
-                    Text("解析分享链接后，文件会显示在这里。")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    DownloadEmptyState(icon: "cloud",
+                                       title: "还没有内容",
+                                       message: "粘贴分享链接解析，或切到「我的网盘」选择文件")
                 } else if share.filteredEntries.isEmpty {
-                    Text(share.shareLoading ? "正在读取目录…" :
-                         (share.shareEntries.isEmpty ? "此目录为空。" : "没有匹配的文件或文件夹。"))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if share.shareLoading {
+                        DownloadEmptyState(icon: "cloud",
+                                           title: "正在加载",
+                                           message: "正在读取当前目录…")
+                    } else if share.shareEntries.isEmpty {
+                        DownloadEmptyState(icon: "folder",
+                                           title: "此目录为空",
+                                           message: "当前目录中没有可显示的文件或文件夹")
+                    } else {
+                        DownloadEmptyState(icon: "magnifyingglass",
+                                           title: "没有匹配的文件",
+                                           message: "请修改搜索内容或清空搜索")
+                    }
                 } else {
                     ShareFileTable(entries: share.filteredEntries, selection: $share.selectedEntries,
                                    directoryID: share.sharePath.last?.id, scrollTarget: share.scrollTarget,
@@ -632,32 +1067,26 @@ struct ContentView: View {
                                    favorite: favoriteSelectedEntry)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                if share.shareReference != nil {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("点击勾选，Shift 点击连选；双击文件夹打开。")
-                            if share.shareReference?.cloud == .baidu {
-                                Text("百度分享支持浏览和收藏，暂不支持下载。")
-                            } else {
-                                Text(share.shareReference?.cloud == .aliyun || share.shareReference?.cloud == .xunlei
-                                     || share.shareReference?.cloud == .pikpak || share.shareReference?.cloud == .tianyi
-                                     ? "分享文件通过转存下载，下载成功后清理副本。"
-                                     : "优先免转存下载；失败后自动转存，下载成功后清理副本。")
-                            }
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        Spacer()
-                        if share.shareReference?.cloud != .baidu {
-                            Button("下载选中") { downloadShares(share.selectedEntries) }
-                                .disabled(share.selectedEntries.isEmpty || share.shareLoading)
-                                .buttonStyle(DownloadPrimaryButtonStyle())
-                            Button("下载全部") { downloadShares(nil) }
-                                .disabled(share.shareEntries.isEmpty || share.shareLoading)
-                                .buttonStyle(DownloadSecondaryButtonStyle())
-                        }
+                HStack(spacing: 8) {
+                    if share.shareReference?.cloud == .baidu {
+                        Text("百度分享支持浏览和收藏，暂不支持下载。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if share.shareReference?.cloud != .baidu {
+                        Button("下载选中") { downloadShares(share.selectedEntries) }
+                            .disabled(share.shareReference == nil || share.selectedEntries.isEmpty || share.shareLoading)
+                            .buttonStyle(DownloadPrimaryButtonStyle())
+                        Button("下载全部") { downloadShares(nil) }
+                            .disabled(share.shareReference == nil || share.shareEntries.isEmpty || share.shareLoading)
+                            .buttonStyle(DownloadSecondaryButtonStyle())
+                        Button("获取直链") {}
+                            .disabled(true)
+                            .buttonStyle(DownloadSecondaryButtonStyle())
                     }
                 }
+                .padding(.top, share.shareReference == nil ? 24 : 24)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -675,42 +1104,36 @@ struct ContentView: View {
                 HStack {
                     Label("我的网盘", systemImage: "externaldrive")
                         .font(.headline)
-                    if let account = cloudAccounts.accounts.first(where: { $0.id == drive.accountID }) {
-                        Text("\(account.cloud.title) · \(account.name)").font(.caption).foregroundStyle(.secondary)
-                    }
                     Spacer()
-                    if drive.loading {
-                        Text("正在读取…").font(.caption).foregroundStyle(.secondary)
-                        ProgressView().controlSize(.small)
-                    }
-                    Button("账号") { sidebar.selection = .accounts }
-                        .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
                         ForEach(CloudProvider.allCases, id: \.self) { provider in
                             let selectedAccount = cloudAccounts.account(for: provider)
                             let selected = cloudAccounts.accounts.first(where: { $0.id == drive.accountID })?.cloud == provider
                             Button {
                                 if let account = selectedAccount {
                                     selectAccount(account.id)
-                                    loadDriveDirectory([CloudShareDirectory(id: "0", name: "我的网盘")])
+                                    loadDriveDirectory([CloudShareDirectory(id: "0", name: "根目录")])
                                 } else {
                                     sidebar.selection = .accounts
                                 }
                             } label: {
-                                HStack(spacing: 5) {
+                                HStack(spacing: 6) {
                                     providerIcon(provider)
                                     Text(provider.title)
+                                        .font(.callout.weight(selected ? .semibold : .regular))
                                 }
+                                .frame(height: 38)
                                 .foregroundStyle(selected ? Color.primary : Color.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 7)
-                                .background(selected ? Color.accentColor.opacity(0.10) : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 7))
+                                .padding(.horizontal, 10)
+                                .background(selected ? Color.accentColor.opacity(0.08) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6))
                                 .overlay(alignment: .bottom) {
                                     if selected {
-                                        Rectangle().fill(Color.primary).frame(height: 2)
+                                        Rectangle()
+                                            .fill(Color.primary)
+                                            .frame(height: 2)
                                     }
                                 }
                             }
@@ -728,7 +1151,9 @@ struct ContentView: View {
                             ForEach(Array(drive.path.enumerated()), id: \.offset) { index, component in
                                 if index > 0 { Text("/").foregroundStyle(.secondary) }
                                 if index == drive.path.count - 1 {
-                                    Text(component.name).foregroundStyle(.secondary)
+                                    Label(component.name, systemImage: "folder")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
                                 } else {
                                     Button(component.name) {
                                         loadDriveDirectory(Array(drive.path.prefix(index + 1)))
@@ -740,17 +1165,60 @@ struct ContentView: View {
                         }
                         .font(.caption)
                     }
-                    TextField("搜索当前目录", text: $drive.filter)
-                        .downloadField(width: 150, height: 32)
+                    if drive.searchExpanded || !drive.filter.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundStyle(.secondary)
+                            TextField("搜索当前目录", text: $drive.filter)
+                                .textFieldStyle(.plain)
+                                .frame(width: 138)
+                                .focused($driveSearchFocused)
+                                .onChange(of: driveSearchFocused) { focused in
+                                    if !focused, drive.filter.isEmpty { drive.searchExpanded = false }
+                                }
+                        }
+                        .downloadField(width: 176, height: 32)
+                        .background {
+                            SearchOutsideClickMonitor(
+                                isExpanded: Binding(get: { drive.searchExpanded },
+                                                    set: { drive.searchExpanded = $0 }),
+                                filter: $drive.filter,
+                                onOutside: {
+                                    driveSearchFocused = false
+                                    drive.searchExpanded = false
+                                }
+                            )
+                        }
+                    } else {
+                        Button {
+                            drive.searchExpanded = true
+                            driveSearchFocused = true
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13, weight: .regular))
+                        }
                         .disabled(drive.accountID == nil || drive.loading)
-                    Button("上级") { loadDriveDirectory(Array(drive.path.dropLast())) }
+                        .frame(width: 32, height: 32)
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        loadDriveDirectory(Array(drive.path.dropLast()))
+                    } label: {
+                        Label("上级", systemImage: "arrow.up")
+                    }
                         .disabled(drive.path.count <= 1 || drive.loading)
+                        .font(.system(size: 13))
                         .buttonStyle(DownloadSecondaryButtonStyle())
-                    Button("刷新") {
+                    Button {
                         loadDriveDirectory(drive.path.isEmpty
-                            ? [CloudShareDirectory(id: "0", name: "我的网盘")] : drive.path, resetFilter: false)
+                            ? [CloudShareDirectory(id: "0", name: "根目录")] : drive.path, resetFilter: false)
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
                     }
                     .disabled(drive.loading)
+                    .font(.system(size: 13))
                     .buttonStyle(DownloadSecondaryButtonStyle())
                 }
                 if drive.accountID != nil {
@@ -763,12 +1231,28 @@ struct ContentView: View {
                     }
                     .fixedSize()
                 }
-                Divider()
                 if drive.accountID == nil || drive.filteredEntries.isEmpty {
-                    Text(drive.loading ? "正在读取网盘…" : drive.accountID == nil ? "请确认已登录网盘账号并点击刷新。"
-                         : drive.entries.isEmpty ? "此目录为空。" : "没有匹配的文件或文件夹。")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if drive.loading {
+                        DownloadEmptyState(icon: "cloud",
+                                           title: "正在加载",
+                                           message: "正在读取网盘目录…")
+                    } else if drive.accountID == nil {
+                        DownloadEmptyState(icon: "person.crop.circle",
+                                           title: "还没有账号",
+                                           message: "登录网盘账号后即可浏览我的网盘")
+                    } else if !drive.filter.isEmpty {
+                        DownloadEmptyState(icon: "magnifyingglass",
+                                           title: "没有匹配的文件",
+                                           message: "请修改搜索内容或清空搜索")
+                    } else if drive.entries.isEmpty {
+                        DownloadEmptyState(icon: "folder",
+                                           title: "此目录为空",
+                                           message: "当前目录中没有可显示的文件或文件夹")
+                    } else {
+                        DownloadEmptyState(icon: "magnifyingglass",
+                                           title: "没有匹配的文件",
+                                           message: "请修改搜索内容或清空搜索")
+                    }
                 } else {
                     ShareFileTable(entries: drive.filteredEntries, selection: $drive.selection,
                                    directoryID: drive.path.last?.id, scrollTarget: nil, isLoading: drive.loading,
@@ -777,23 +1261,26 @@ struct ContentView: View {
                                    }, download: readOnly ? nil : { downloadDriveFiles($0) }, favorite: nil)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                if drive.accountID != nil {
-                    HStack {
-                        Text("点击勾选，Shift 点击连选；双击文件夹打开。不会修改网盘文件。")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        if readOnly {
-                            Text("百度网盘暂仅支持浏览").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            Button("下载选中") { downloadDriveFiles(drive.selection) }
-                                .disabled(drive.selection.isEmpty || drive.loading)
-                                .buttonStyle(DownloadPrimaryButtonStyle())
-                            Button("下载全部") { downloadDriveFiles(nil) }
-                                .disabled(drive.entries.isEmpty || drive.loading)
-                                .buttonStyle(DownloadSecondaryButtonStyle())
-                        }
+                HStack(spacing: 8) {
+                    if readOnly {
+                        Text("百度网盘暂仅支持浏览")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    if !readOnly {
+                        Button("下载选中") { downloadDriveFiles(drive.selection) }
+                            .disabled(drive.accountID == nil || drive.selection.isEmpty || drive.loading)
+                            .buttonStyle(DownloadPrimaryButtonStyle())
+                        Button("下载全部") { downloadDriveFiles(nil) }
+                            .disabled(drive.accountID == nil || drive.entries.isEmpty || drive.loading)
+                            .buttonStyle(DownloadSecondaryButtonStyle())
+                    }
+                    Button("获取直链") {}
+                        .disabled(true)
+                        .buttonStyle(DownloadSecondaryButtonStyle())
                 }
+                .padding(.top, 24)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -1080,7 +1567,7 @@ struct ContentView: View {
         share.shareToken = nil
         share.shareAccountID = nil
         share.shareClient = nil
-        share.sharePath = []
+        share.sharePath = [.root]
         share.shareEntries = []
         share.selectedEntries = []
         share.filter = ""
@@ -1189,117 +1676,288 @@ struct ContentView: View {
 
     private var settingsPage: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                PageHeading(title: "设置", subtitle: "调整下载与界面偏好。")
+            VStack(alignment: .leading, spacing: 16) {
+                PageHeading(title: "设置", subtitle: "所有改动即时生效，无需保存")
 
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Label("下载", systemImage: "arrow.down.circle")
-                            .font(.headline)
-                        HStack(spacing: 12) {
-                            Text("保存位置")
-                            Spacer(minLength: 8)
-                            Text(manager.directory.path)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
-                            Button("更改…") { manager.chooseDirectory() }
-                        }
-                        HStack(spacing: 12) {
-                            Text("性能模式")
-                            Spacer(minLength: 8)
-                            Picker("性能模式", selection: Binding(
-                                get: { manager.performance.tier },
-                                set: { tier in
-                                    if tier == .overload && manager.performance.tier != .overload {
-                                        sidebar.dialog = AppDialog(
-                                            title: "启用超载模式",
-                                            message: "超载模式允许单文件最多 2048 路连接。高并发可能触发网盘限流、临时封禁或降低磁盘性能。",
-                                            confirmTitle: "启用",
-                                            cancelTitle: "取消",
-                                            destructive: true
-                                        ) {
-                                            var value = manager.performance
-                                            value.tier = .overload
-                                            manager.setPerformance(value)
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SurfaceCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Label("网络与下载", systemImage: "network")
+                                    .font(.headline)
+
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text("性能档位")
+                                        .frame(width: 160, alignment: .leading)
+                                    HStack(spacing: 4) {
+                                        ForEach(DownloadPerformanceTier.allCases) { tier in
+                                            Button(tier.title) {
+                                                if tier == .overload && manager.performance.tier != .overload {
+                                                    sidebar.dialog = AppDialog(
+                                                        title: "启用超载模式",
+                                                        message: "超载模式允许单文件最多 2048 路连接。高并发可能触发网盘限流、临时封禁或降低磁盘性能。",
+                                                        confirmTitle: "启用",
+                                                        cancelTitle: "取消",
+                                                        destructive: true
+                                                    ) {
+                                                        var value = manager.performance
+                                                        value.tier = .overload
+                                                        manager.setPerformance(value)
+                                                    }
+                                                } else {
+                                                    var value = manager.performance
+                                                    value.tier = tier
+                                                    value.connections = min(value.connections, tier.ceiling)
+                                                    manager.setPerformance(value)
+                                                }
+                                            }
+                                            .buttonStyle(DownloadSegmentButtonStyle(
+                                                selected: manager.performance.tier == tier,
+                                                width: 62
+                                            ))
                                         }
-                                    } else {
-                                        var value = manager.performance
-                                        value.tier = tier
-                                        value.connections = min(value.connections, tier.ceiling)
-                                        manager.setPerformance(value)
                                     }
-                                })) {
-                                ForEach(DownloadPerformanceTier.allCases) { tier in
-                                    Text(tier.title).tag(tier)
+                                    .padding(3)
+                                    .background(Color(nsColor: .controlBackgroundColor),
+                                                in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                                    }
+                                    Button {
+                                        sidebar.diskMediaSheet = true
+                                    } label: {
+                                        Image(systemName: "internaldrive")
+                                            .font(.system(size: 15))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 34, height: 34)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .background(Color(nsColor: .controlBackgroundColor),
+                                                in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                                    }
+                                    .help("手动指定磁盘类型")
                                 }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .fixedSize()
-                        }
-                        HStack {
-                            Text("单文件并发上限")
-                            Spacer()
-                            TextField("单文件并发上限", value: Binding(
-                                get: { manager.performance.connections },
-                                set: { connections in
-                                    var value = manager.performance
-                                    value.connections = connections
-                                    manager.setPerformance(value)
-                                }), format: .number)
-                                .labelsHidden()
-                                .frame(width: 80)
-                            Stepper("", value: Binding(
-                                get: { manager.performance.connections },
-                                set: { connections in
-                                    var value = manager.performance
-                                    value.connections = connections
-                                    manager.setPerformance(value)
-                                }), in: 1...manager.performance.tier.ceiling)
-                                .labelsHidden()
-                            Text("路 / 最多 \(manager.performance.tier.ceiling) 路")
-                                .foregroundStyle(.secondary)
-                        }
-                        Text("设置对新启动或继续的任务生效。高并发可能触发网盘限流或影响磁盘性能，实际并发可能较低。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        if let error = manager.performanceError {
-                            Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-                        }
-                    }
-                }
 
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Label("外观", systemImage: "paintpalette")
-                            .font(.headline)
-                        HStack(spacing: 12) {
-                            Text("界面外观")
-                            Spacer(minLength: 8)
-                            Picker("界面外观", selection: $appearance) {
-                                ForEach(AppAppearance.allCases) { option in
-                                    Text(option.title).tag(option)
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text("并发设置")
+                                        .frame(width: 160, alignment: .leading)
+                                    HStack(spacing: 0) {
+                                        Button {
+                                            sidebar.threadSelection = ThreadSelection(provider: nil)
+                                        } label: {
+                                            Image(systemName: "arrow.down.circle")
+                                                .frame(width: 32, height: 32)
+                                        }
+                                        .buttonStyle(.plain)
+                                        ForEach(CloudProvider.allCases, id: \.self) { provider in
+                                            Divider().frame(height: 18)
+                                            Button {
+                                                sidebar.threadSelection = ThreadSelection(provider: provider)
+                                            } label: {
+                                                providerIcon(provider)
+                                                    .frame(width: 32, height: 32)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .background(Color(nsColor: .controlBackgroundColor),
+                                                in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(Color(nsColor: .separatorColor).opacity(0.5))
+                                    }
+                                }
+                                HStack {
+                                    Text("")
+                                        .frame(width: 160)
+                                    Text("设置对新启动或继续的任务生效。高并发可能触发限流或降低磁盘性能。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                if let error = manager.performanceError {
+                                    Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                                 }
                             }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .fixedSize()
+                        }
+
+                        SurfaceCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Label("任务与网络", systemImage: "slider.horizontal.3")
+                                    .font(.headline)
+
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text("同时下载任务数")
+                                        .frame(width: 160, alignment: .leading)
+                                Picker("同时下载任务数", selection: Binding(
+                                        get: { manager.networkSettings.simultaneousTasks },
+                                        set: { value in
+                                            var settings = manager.networkSettings
+                                            settings.simultaneousTasks = min(10, max(1, value))
+                                            manager.setNetworkSettings(settings)
+                                    })) {
+                                    ForEach([1,2,3,4,5,6,8,10], id: \.self) { value in
+                                        Text("\(value) 个").tag(value)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .frame(width: 100, height: 34)
+
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text("机械盘连接上限")
+                                        .frame(width: 160, alignment: .leading)
+                                    Picker("机械盘连接上限", selection: Binding(
+                                        get: { manager.networkSettings.hddConnectionLimit },
+                                        set: { value in
+                                            var settings = manager.networkSettings
+                                            settings.hddConnectionLimit = value
+                                            manager.setNetworkSettings(settings)
+                                        })) {
+                                        ForEach([8,16,32,64,96,128,192,256,512,1024], id: \.self) { value in
+                                            Text("\(value)").tag(value)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.menu)
+                                    .frame(width: 120, height: 34)
+                                }
+
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text("全局限速")
+                                        .frame(width: 160, alignment: .leading)
+                                    Picker("全局限速", selection: Binding(
+                                        get: { manager.networkSettings.maxTotalSpeedBytesPerSecond },
+                                        set: { value in
+                                            var settings = manager.networkSettings
+                                            settings.maxTotalSpeedBytesPerSecond = value
+                                            manager.setNetworkSettings(settings)
+                                        })) {
+                                        Text("不限速").tag(Int64(0))
+                                        Text("1 MB/s").tag(Int64(1024 * 1024))
+                                        Text("2 MB/s").tag(Int64(2 * 1024 * 1024))
+                                        Text("5 MB/s").tag(Int64(5 * 1024 * 1024))
+                                        Text("10 MB/s").tag(Int64(10 * 1024 * 1024))
+                                        Text("20 MB/s").tag(Int64(20 * 1024 * 1024))
+                                        Text("50 MB/s").tag(Int64(50 * 1024 * 1024))
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.menu)
+                                    .frame(width: 180, height: 34)
+                                }
+
+                                HStack(alignment: .center, spacing: 12) {
+                                    Text("代理")
+                                        .frame(width: 160, alignment: .leading)
+                                    Toggle("跟随 macOS 系统代理", isOn: Binding(
+                                        get: { manager.networkSettings.followSystemProxy },
+                                        set: { value in
+                                            var settings = manager.networkSettings
+                                            settings.followSystemProxy = value
+                                            manager.setNetworkSettings(settings)
+                                        }))
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+
+                        SurfaceCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Label("存储", systemImage: "externaldrive")
+                                    .font(.headline)
+                                HStack(spacing: 12) {
+                                    Text("下载目录")
+                                        .frame(width: 112, alignment: .leading)
+                                    Spacer(minLength: 8)
+                                    Text(manager.directory.path)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .textSelection(.enabled)
+                                    Button("更改…") { manager.chooseDirectory() }
+                                        .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
+                                }
+                            }
                         }
                     }
+                    .frame(maxWidth: .infinity)
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        SurfaceCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Label("外观", systemImage: "paintpalette")
+                                    .font(.headline)
+                                HStack(spacing: 12) {
+                                    Text("主题")
+                                        .frame(width: 70, alignment: .leading)
+                                    Picker("主题", selection: $appearance) {
+                                        ForEach(AppAppearance.allCases) { option in
+                                            Text(option.title).tag(option)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.segmented)
+                                    .fixedSize()
+                                }
+                                Text("跟随系统自动切换")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        SurfaceCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Label("播放器", systemImage: "play.rectangle")
+                                        .font(.headline)
+                                    Spacer()
+                                    Text(vlcStatus.ready ? "已就绪" : "未检测到")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(vlcStatus.ready ? Color.green : Color.secondary)
+                                }
+                                Text(vlcStatus.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text("下载中的视频可直接播放已下载部分，无需等下载完成")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                HStack {
+                                    Spacer()
+                                    Button("重新检测") { vlcStatus.detect() }
+                                        .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
+                                    Button("打开下载页") {
+                                        NSWorkspace.shared.open(URL(string: "https://www.videolan.org/vlc/")!)
+                                    }
+                                    .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
                 }
+                .frame(maxWidth: .infinity)
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollContentBackground(.hidden)
+        .task(id: sidebar.selection) {
+            if sidebar.selection == .settings { vlcStatus.detect() }
+        }
     }
+
+}
 
     private var accountsPage: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                PageHeading(title: "账号", subtitle: "登录网盘后可浏览文件和下载分享。")
+            VStack(alignment: .leading, spacing: 12) {
+                PageHeading(title: "账号", subtitle: "登录后可浏览「我的网盘」、转存分享文件；不登录也能用直链下载")
 
                 if let error = cloudAccounts.error {
                     Label(error, systemImage: "exclamationmark.triangle")
@@ -1309,32 +1967,27 @@ struct ContentView: View {
                 }
 
                 SurfaceCard {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Label("网盘", systemImage: "cloud")
-                            .font(.headline)
-                        Text("分别管理各网盘的账号；分享链接会自动使用对应网盘的账号。")
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("网盘账号", systemImage: "person.crop.circle")
+                                .font(.headline)
+                            Spacer()
+                            Button("导出 Cookie") { exportCloudCookies() }
+                                .buttonStyle(DownloadSecondaryButtonStyle(height: 26))
+                        }
+                        Text("九家可同时登录。登录失败可以重试，或点「登录账号」换一种方式。凭证只保存在本机，不外传。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 16)],
-                                  alignment: .leading, spacing: 16) {
+                        LazyVGrid(columns: [
+                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12),
+                            GridItem(.flexible(), spacing: 12)
+                        ], alignment: .leading, spacing: 10) {
                             ForEach(CloudProvider.allCases, id: \.self) { provider in
                                 providerAccountCard(provider)
                             }
                         }
                     }
-                }
-
-                accountDetails
-
-                SurfaceCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("提示", systemImage: "info.circle")
-                            .font(.headline)
-                        Text("登录凭证保存在这台 Mac 的钥匙串中；阿里自动续期还会保存隔离的网页会话。")
-                        Text("继续下载使用任务绑定的账号；尚未转存的分享任务重新下载时使用该网盘当前选中的账号。")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 }
             }
             .padding(24)
@@ -1360,58 +2013,315 @@ struct ContentView: View {
 
     private func providerAccountCard(_ provider: CloudProvider) -> some View {
         let providerAccounts = cloudAccounts.accounts.filter { $0.cloud == provider }
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(provider.title.hasSuffix("网盘") ? provider.title : "\(provider.title)网盘").font(.headline)
+        let account = cloudAccounts.account(for: provider)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 8) {
+                providerIcon(provider)
+                    .frame(width: 20, height: 20)
+                Text(provider.title.hasSuffix("网盘") ? provider.title : "\(provider.title)网盘")
+                    .font(.callout.weight(.semibold))
                 Spacer()
-                Text(providerAccounts.isEmpty ? "未添加" : "已添加")
+                Text(account == nil ? "未登录" : "已登录")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(account == nil ? Color.secondary : Color.green)
             }
-            Text(providerAccounts.isEmpty ? "添加账号后即可使用" : "已添加 \(providerAccounts.count) 个账号")
+            Text(providerHint(provider))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Menu {
-                ForEach(providerAccounts) { account in
-                    Button {
-                        selectAccount(account.id)
-                    } label: {
-                        if account.id == cloudAccounts.account(for: provider)?.id {
-                            Label(account.name, systemImage: "checkmark")
+                .frame(height: 24, alignment: .topLeading)
+                .lineLimit(2)
+            if let account {
+                Text(account.name)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            ProviderAccountCapacityView(provider: provider, account: account)
+            HStack(spacing: 6) {
+                Button("账号列表") {
+                    sidebar.accountManager = ProviderAccountSelection(provider: provider)
+                }
+                .frame(maxWidth: .infinity)
+                .disabled(providerAccounts.isEmpty)
+                .buttonStyle(DownloadSecondaryButtonStyle(height: 24))
+                if provider == .quark {
+                    Button("登录账号") {
+                        sidebar.loginOptions = ProviderAccountSelection(provider: provider)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(DownloadSecondaryButtonStyle(height: 24))
+                } else {
+                    Button("登录账号") {
+                        if provider == .xunlei {
+                            cloudAccounts.loginMethod = .web(provider)
+                            cloudAccounts.showingLogin = true
                         } else {
-                            Text(account.name)
+                            cloudAccounts.loginMethod = .web(provider)
+                            cloudAccounts.showingLogin = true
                         }
                     }
-                }
-            } label: {
-                Text("账号列表").frame(maxWidth: .infinity)
-            }
-            .disabled(providerAccounts.isEmpty)
-            if provider == .quark {
-                Menu("登录账号") {
-                    Button("夸克 App 扫码登录") {
-                        cloudAccounts.loginMethod = .qr
-                        cloudAccounts.showingLogin = true
-                    }
-                    Button("网页登录") {
-                        cloudAccounts.loginMethod = .web(provider)
-                        cloudAccounts.showingLogin = true
-                    }
-                }
-            } else {
-                Button("登录账号") {
-                    cloudAccounts.loginMethod = .web(provider)
-                    cloudAccounts.showingLogin = true
+                    .frame(maxWidth: .infinity)
+                    .buttonStyle(DownloadSecondaryButtonStyle(height: 24))
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
+        .padding(10)
         .background(Color(nsColor: .textBackgroundColor).opacity(0.45),
                     in: RoundedRectangle(cornerRadius: 10))
         .overlay {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color(nsColor: .separatorColor).opacity(0.4))
+        }
+    }
+
+    private func providerHint(_ provider: CloudProvider) -> String {
+        switch provider {
+        case .quark: return "扫码或内嵌登录"
+        case .uc: return "内嵌登录或网页登录"
+        case .aliyun: return "内嵌登录"
+        case .xunlei: return "短信或内嵌登录"
+        case .baidu: return "网页登录"
+        case .mobile: return "内嵌登录"
+        case .pikpak: return "账号密码或内嵌登录"
+        case .tianyi: return "内嵌登录"
+        case .pan115: return "网页登录，Cookie 自动保存"
+        }
+    }
+
+    private func loginOptionsSheet(_ provider: CloudProvider) -> some View {
+        let content = VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                providerIcon(provider)
+                    .frame(width: 20, height: 20)
+                Text("登录\(provider.title)")
+                    .font(.headline)
+                Spacer()
+            }
+            if provider == .quark {
+                Button("夸克 App 扫码登录") {
+                    cloudAccounts.loginMethod = .qr
+                    sidebar.loginOptions = nil
+                    cloudAccounts.showingLogin = true
+                }
+                .frame(maxWidth: .infinity)
+                .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
+            }
+            Button(provider == .quark ? "网页登录" : "内嵌登录") {
+                cloudAccounts.loginMethod = .web(provider)
+                sidebar.loginOptions = nil
+                cloudAccounts.showingLogin = true
+            }
+            .frame(maxWidth: .infinity)
+            .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
+        }
+        let panel = content.padding(20)
+        return panel.frame(width: 360)
+    }
+
+    private func threadSelectionSheet(_ selection: ThreadSelection) -> some View {
+        let presets: [Int]
+        if selection.provider == .xunlei {
+            presets = [6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+                .filter { $0 <= manager.performance.tier.ceiling }
+        } else if selection.provider == .pan115 {
+            presets = [8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+                .filter { $0 <= manager.performance.tier.ceiling }
+        } else {
+            presets = [16, 32, 64, 128, 256, 512, 1024, 2048]
+                .filter { $0 <= manager.performance.tier.ceiling }
+        }
+        let current = manager.connectionLimit(for: selection.provider)
+        let nearestIndex = presets.indices.min(by: {
+            abs(presets[$0] - current) < abs(presets[$1] - current)
+        }) ?? 0
+        let content = VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                if let provider = selection.provider {
+                    providerIcon(provider).frame(width: 20, height: 20)
+                } else {
+                    Image(systemName: "arrow.down.circle").frame(width: 20, height: 20)
+                }
+                Text("\(selection.title)并发连接数")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    sidebar.threadSelection = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+            HStack(spacing: 12) {
+                Text("并发数")
+                Spacer()
+                Text("\(manager.connectionLimit(for: selection.provider)) 路")
+                    .font(.headline.monospacedDigit())
+                    .frame(width: 90, alignment: .trailing)
+            }
+            ThreadPresetWheel(
+                presets: presets,
+                selection: manager.connectionLimit(for: selection.provider),
+                onSelect: { value in
+                    manager.setConnectionLimit(value, for: selection.provider)
+                }
+            )
+            Text("并非线程越多越快，大多数情况下使用默认即可")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("最多可设置 \(manager.performance.tier.ceiling) 路；实际并发受网盘限制。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { sidebar.threadSelection = nil }
+                    .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
+                Button("确定") { sidebar.threadSelection = nil }
+                    .buttonStyle(DownloadPrimaryButtonStyle(height: 32, minWidth: 76))
+            }
+        }
+        let panel = content.padding(20)
+        return panel.frame(width: 390)
+    }
+
+    private var diskMediaSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("磁盘类型")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    sidebar.diskMediaSheet = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Picker("磁盘类型", selection: Binding(
+                get: { manager.diskMedia },
+                set: { manager.setDiskMedia($0) }
+            )) {
+                ForEach(DiskMediaMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.radioGroup)
+            .padding(.vertical, 4)
+
+            Text(manager.diskMedia == .auto
+                 ? "软件会读取下载目录所在磁盘类型，并自动选择批量写入方式。"
+                 : "手动选择后，所有新建共写下载任务都会使用该磁盘类型。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack {
+                Spacer()
+                Button("取消") { sidebar.diskMediaSheet = false }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
+                Button("确定") { sidebar.diskMediaSheet = false }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(DownloadPrimaryButtonStyle(height: 32, minWidth: 76))
+            }
+        }
+        .padding(20)
+        .frame(width: 390)
+    }
+
+    private func accountManagerSheet(_ provider: CloudProvider) -> some View {
+        let providerAccounts = cloudAccounts.accounts.filter { $0.cloud == provider }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                providerIcon(provider)
+                    .frame(width: 20, height: 20)
+                Text("\(provider.title)账号")
+                    .font(.headline)
+                Spacer()
+            }
+            if providerAccounts.isEmpty {
+                Text("暂无已登录账号")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            } else {
+                List {
+                    ForEach(providerAccounts) { account in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(account.name)
+                                    .font(.callout.weight(.medium))
+                                Text(account.id)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if cloudAccounts.account(for: provider)?.id == account.id {
+                                Label("当前", systemImage: "checkmark")
+                                    .foregroundStyle(.green)
+                                    .font(.caption)
+                            }
+                            Button("选择") {
+                                selectAccount(account.id)
+                            }
+                            .disabled(cloudAccounts.account(for: provider)?.id == account.id)
+                            Button("移除", role: .destructive) {
+                                do { try cloudAccounts.remove(account.id) }
+                                catch { cloudAccounts.error = error.localizedDescription }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                .frame(height: min(CGFloat(providerAccounts.count * 58 + 16), 280))
+                .listStyle(.plain)
+                .background(Color(nsColor: .textBackgroundColor).opacity(0.35),
+                            in: RoundedRectangle(cornerRadius: 8))
+            }
+            HStack {
+                Spacer()
+                Button("关闭") { sidebar.accountManager = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 430)
+    }
+
+    private func exportCloudCookies() {
+        let panel = NSSavePanel()
+        panel.nameFieldLabel = "导出文件"
+        panel.nameFieldStringValue = "Kiki-Cookies.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let payload = cloudAccounts.accounts.map { account in
+            [
+                "provider": account.cloud.rawValue,
+                "name": account.name,
+                "accountID": account.id,
+                "cookies": account.cookies.map { cookie in
+                    [
+                        "name": cookie.name,
+                        "value": cookie.value,
+                        "domain": cookie.domain,
+                        "path": cookie.path
+                    ]
+                }
+            ] as [String: Any]
+        }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: url, options: .atomic)
+            sidebar.showToast("Cookie 已导出")
+        } catch {
+            cloudAccounts.error = "导出 Cookie 失败：\(error.localizedDescription)"
         }
     }
 
@@ -1432,7 +2342,7 @@ struct ContentView: View {
                 .frame(width: 16, height: 16)
         } else {
             Image(systemName: cloudProviderFallbackIcon(provider))
-                .font(.caption)
+                .frame(width: 16, height: 16)
         }
     }
 
@@ -1480,6 +2390,40 @@ struct ContentView: View {
 private final class AliyunRenewalViewState: ObservableObject {
     @Published var renewing = false
     @Published var notice: String?
+}
+
+@MainActor
+private struct ProviderAccountCapacityView: View {
+    let provider: CloudProvider
+    let account: CloudAccount?
+    @StateObject private var capacity = CloudCapacityModel()
+
+    var body: some View {
+        if let account {
+            HStack(spacing: 4) {
+                Image(systemName: "externaldrive")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if capacity.loading {
+                    Text("容量读取中")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let value = capacity.capacity {
+                    Text(provider == .baidu ? value.estimatedDescription : value.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text("容量暂不可用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .task(id: account.id) {
+                await capacity.load(account: account)
+            }
+        }
+    }
 }
 
 private struct ProviderAccountStatus: View {
@@ -1683,6 +2627,29 @@ private struct DownloadPrimaryButtonStyle: ButtonStyle {
                 Color.accentColor.opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.45),
                 in: RoundedRectangle(cornerRadius: 6)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+private struct DownloadSegmentButtonStyle: ButtonStyle {
+    let selected: Bool
+    let width: CGFloat
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.caption.weight(selected ? .semibold : .regular))
+            .frame(width: width, height: 28)
+            .foregroundStyle(selected ? Color.primary : Color.secondary)
+            .background(
+                selected ? Color(nsColor: .textBackgroundColor) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(selected ? Color(nsColor: .separatorColor).opacity(0.65) : Color.clear)
+            }
+            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
             .contentShape(RoundedRectangle(cornerRadius: 6))
     }
 }

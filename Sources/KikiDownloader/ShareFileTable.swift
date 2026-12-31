@@ -273,7 +273,50 @@ private final class ShareFileCell: NSTableCellView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func configure(_ entry: CloudFileEntry, selected: Bool) {
-        icon.image = NSImage(systemSymbolName: entry.isDirectory ? "folder" : "doc", accessibilityDescription: nil)
+        let iconName: String
+        let iconColor: NSColor
+        if entry.isDirectory {
+            iconName = "folder.fill"
+            iconColor = .systemOrange
+        } else {
+            switch entry.name.lowercased().split(separator: ".").last.map(String.init) {
+            case "mp4", "mov", "mkv", "avi", "wmv", "flv", "m4v", "webm", "ts":
+                iconName = "play.rectangle.fill"
+                iconColor = .systemBlue
+            case "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif", "svg":
+                iconName = "photo.fill"
+                iconColor = .systemGreen
+            case "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus":
+                iconName = "waveform"
+                iconColor = .systemPurple
+            case "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "cab":
+                iconName = "archivebox.fill"
+                iconColor = .systemYellow
+            case "pdf":
+                iconName = "doc.richtext.fill"
+                iconColor = .systemRed
+            case "txt", "md", "rtf", "log", "csv":
+                iconName = "doc.text.fill"
+                iconColor = .secondaryLabelColor
+            case "doc", "docx", "pages":
+                iconName = "doc.fill"
+                iconColor = .systemBlue
+            case "xls", "xlsx", "numbers", "ods":
+                iconName = "tablecells.fill"
+                iconColor = .systemGreen
+            case "ppt", "pptx", "key", "odp":
+                iconName = "rectangle.split.3x1.fill"
+                iconColor = .systemOrange
+            case "dmg", "iso", "pkg", "exe", "msi", "apk":
+                iconName = "shippingbox.fill"
+                iconColor = .systemGray
+            default:
+                iconName = "doc.fill"
+                iconColor = .secondaryLabelColor
+            }
+        }
+        icon.image = NSImage(systemSymbolName: iconName, accessibilityDescription: nil)
+        icon.contentTintColor = iconColor
         name.stringValue = entry.name
         size.stringValue = entry.isDirectory ? "" :
             entry.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? ""

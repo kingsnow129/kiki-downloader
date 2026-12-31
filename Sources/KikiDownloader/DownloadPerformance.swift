@@ -24,8 +24,40 @@ enum DownloadPerformanceTier: String, Codable, CaseIterable, Identifiable {
 struct DownloadPerformance: Codable, Equatable {
     var tier: DownloadPerformanceTier = .standard
     var connections: Int = 4
+    var directConnections: Int?
+    var providerConnections: [String: Int]?
 
-    var isValid: Bool { (1...tier.ceiling).contains(connections) }
+    var isValid: Bool {
+        guard (1...tier.ceiling).contains(connections) else { return false }
+        if let directConnections, !(1...tier.ceiling).contains(directConnections) { return false }
+        return providerConnections?.values.allSatisfy { (1...tier.ceiling).contains($0) } ?? true
+    }
+}
+
+enum DiskMediaMode: String, Codable, CaseIterable, Identifiable {
+    case auto, ssd, hdd
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "自动检测（推荐）"
+        case .ssd: return "固态硬盘（SSD）"
+        case .hdd: return "机械硬盘（HDD）"
+        }
+    }
+}
+
+struct NetworkDownloadSettings: Codable, Equatable {
+    var simultaneousTasks: Int = 3
+    var hddConnectionLimit: Int = 32
+    var maxTotalSpeedBytesPerSecond: Int64 = 0
+    var followSystemProxy: Bool = true
+
+    var isValid: Bool {
+        (1...10).contains(simultaneousTasks)
+        && (8...1024).contains(hddConnectionLimit)
+        && maxTotalSpeedBytesPerSecond >= 0
+    }
 }
 
 enum DownloadPerformanceError: LocalizedError {
