@@ -345,6 +345,27 @@ struct DownloadManagerTests {
     }
 
     @Test @MainActor
+    func linkPoolSettingIsSnapshottedForNewTasks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        var settings = manager.networkSettings
+        settings.linkPoolEnabled = true
+        manager.setNetworkSettings(settings)
+        manager.directory = root
+        #expect(manager.add("https://example.test/file"))
+        let id = try #require(manager.items.first?.id)
+        for _ in 0..<100 {
+            if manager.items.first(where: { $0.id == id })?.linkPoolEnabled == true { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(manager.items.first(where: { $0.id == id })?.linkPoolEnabled == true)
+        settings.linkPoolEnabled = false
+        manager.setNetworkSettings(settings)
+        #expect(manager.items.first(where: { $0.id == id })?.linkPoolEnabled == true)
+    }
+
+    @Test @MainActor
     func mechanicalDiskTasksWaitForSameDiskAndResume() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let diskA = root.appendingPathComponent("a")

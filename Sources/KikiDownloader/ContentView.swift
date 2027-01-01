@@ -2103,14 +2103,28 @@ struct ContentView: View {
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("换链加速")
                                         .frame(width: 112, alignment: .leading)
-                                    Toggle("链接池换链加速（暂不可用）", isOn: .constant(false))
+                                        Toggle("链接池换链加速", isOn: Binding(
+                                            get: { manager.networkSettings.linkPoolEnabled },
+                                            set: { enabled in
+                                                if enabled {
+                                                    let alert = NSAlert()
+                                                    alert.alertStyle = .warning
+                                                    alert.messageText = "开启链接池换链加速？"
+                                                    alert.informativeText = "开启后，大文件会预取备用直链并在速度或链接失效时换链重连。额外取链接口可能触发网盘限速或临时封禁；只对夸克和 UC 生效。"
+                                                    alert.addButton(withTitle: "开启")
+                                                    alert.addButton(withTitle: "取消")
+                                                    guard alert.runModal() == .alertFirstButtonReturn else { return }
+                                                }
+                                                var settings = manager.networkSettings
+                                                settings.linkPoolEnabled = enabled
+                                                manager.setNetworkSettings(settings)
+                                            }))
                                     .toggleStyle(.switch)
                                     .controlSize(.small)
-                                    .disabled(true)
                                 }
                                 HStack(alignment: .top, spacing: 12) {
                                     Color.clear.frame(width: 112, height: 1)
-                                    Text("额外取链可能触发网盘限速或临时封禁；现有的失效换链不受影响。")
+                                    Text("仅夸克和 UC 生效；开启后备用取链可能触发限速或临时封禁。设置只影响新启动任务。")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)

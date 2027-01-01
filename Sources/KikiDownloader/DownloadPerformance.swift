@@ -251,6 +251,32 @@ struct NetworkDownloadSettings: Codable, Equatable {
     var hddConnectionLimit: Int = 32
     var maxTotalSpeedBytesPerSecond: Int64 = 0
     var followSystemProxy: Bool = true
+    var linkPoolEnabled: Bool = false
+
+    init(simultaneousTasks: Int = 3, hddConnectionLimit: Int = 32,
+         maxTotalSpeedBytesPerSecond: Int64 = 0, followSystemProxy: Bool = true,
+         linkPoolEnabled: Bool = false) {
+        self.simultaneousTasks = simultaneousTasks
+        self.hddConnectionLimit = hddConnectionLimit
+        self.maxTotalSpeedBytesPerSecond = maxTotalSpeedBytesPerSecond
+        self.followSystemProxy = followSystemProxy
+        self.linkPoolEnabled = linkPoolEnabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case simultaneousTasks, hddConnectionLimit, maxTotalSpeedBytesPerSecond,
+             followSystemProxy, linkPoolEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        simultaneousTasks = try container.decodeIfPresent(Int.self, forKey: .simultaneousTasks) ?? 3
+        hddConnectionLimit = try container.decodeIfPresent(Int.self, forKey: .hddConnectionLimit) ?? 32
+        maxTotalSpeedBytesPerSecond = try container.decodeIfPresent(Int64.self, forKey: .maxTotalSpeedBytesPerSecond) ?? 0
+        followSystemProxy = try container.decodeIfPresent(Bool.self, forKey: .followSystemProxy) ?? true
+        linkPoolEnabled = try container.decodeIfPresent(Bool.self, forKey: .linkPoolEnabled) ?? false
+    }
+
     var isValid: Bool {
         (1...10).contains(simultaneousTasks)
         && (8...1024).contains(hddConnectionLimit)

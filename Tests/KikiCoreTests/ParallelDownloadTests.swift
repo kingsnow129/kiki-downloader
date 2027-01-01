@@ -455,7 +455,7 @@ struct ParallelDownloadTests {
 
     @Test
     func networkSettingsRetainOtherValuesFromLegacyLinkPoolConfigurations() throws {
-        for linkPool in ["", #","linkPoolEnabled":true"#] {
+        for (linkPool, expected) in [("", false), (#","linkPoolEnabled":true"#, true)] {
             let json = """
             {"simultaneousTasks":2,"hddConnectionLimit":64,"maxTotalSpeedBytesPerSecond":123,
              "followSystemProxy":false\(linkPool)}
@@ -465,6 +465,7 @@ struct ParallelDownloadTests {
             #expect(settings.hddConnectionLimit == 64)
             #expect(settings.maxTotalSpeedBytesPerSecond == 123)
             #expect(!settings.followSystemProxy)
+            #expect(settings.linkPoolEnabled == expected)
         }
     }
 

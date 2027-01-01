@@ -125,6 +125,7 @@ struct DownloadItem: Identifiable, Codable {
     var spaceNotice: String?
     var retryNotice: String?
     var retryNotBefore: Date?
+    var linkPoolEnabled: Bool?
     var cloudShare: CloudShareDownloadState?
     var cloudDrive: CloudDriveDownloadState?
 
@@ -1024,6 +1025,7 @@ final class DownloadManager: NSObject, ObservableObject {
             diskReservations[id] = DiskReservation(media: media,
                                                    connectionLimit: media.isHDD ? networkSettings.hddConnectionLimit : nil)
             queuedDiskMedia[id] = nil
+            items[index].linkPoolEnabled = networkSettings.linkPoolEnabled
             items[index].status = .downloading
             guard saveOrReport() else {
                 items[index].status = .paused
@@ -1052,6 +1054,10 @@ final class DownloadManager: NSObject, ObservableObject {
             throw DownloadPerformanceError.diskReservationUnavailable
         }
         return min(requested, reservation.connectionLimit ?? requested)
+    }
+
+    private func linkPoolEnabled(for item: DownloadItem) -> Bool {
+        item.linkPoolEnabled == true && [.quark, .uc].contains(item.cloud)
     }
 
     @discardableResult
@@ -2244,9 +2250,11 @@ final class DownloadManager: NSObject, ObservableObject {
                     items[index].status = .failed
                     items[index].error = "\(message)网盘未完成文件已保留。"
                     _ = saveOrReport()
-                } else if items[index].cloudShare?.phase == .copied, !usedAlternate {
+                } else if items[index].cloudShare?.phase == .copied, !usedAlternate,
+                          linkPoolEnabled(for: items[index]) {
                     startSharePreparation(id, alternateLink: true, previousFailure: message, refreshURL: refreshURL)
-                } else if items[index].cloudDrive != nil, !usedAlternate {
+                } else if items[index].cloudDrive != nil, !usedAlternate,
+                          linkPoolEnabled(for: items[index]) {
                     startDrivePreparation(id, alternateLink: true, previousFailure: message, refreshURL: refreshURL)
                 } else {
                     items[index].status = .failed
@@ -2708,11 +2716,13 @@ extension DownloadManager: URLSessionDataDelegate {
                 NSLog("%@免转存下载失败（%@，%ld），尝试转存。", self.items[index].cloud.title, failure.domain, failure.code)
                 self.startShareFallback(id)
             } else if let failure, self.items[index].cloudShare?.phase == .copied,
-                      transfer.status412, !transfer.usedAlternateLink {
+                      transfer.status412, !transfer.usedAlternateLink,
+                      self.linkPoolEnabled(for: self.items[index]) {
                 self.startSharePreparation(id, alternateLink: true, previousFailure: failure.localizedDescription,
                                            refreshURL: transfer.sessionRefreshURL)
             } else if let failure, self.items[index].cloudDrive != nil,
-                      transfer.status412, !transfer.usedAlternateLink {
+                      transfer.status412, !transfer.usedAlternateLink,
+                      self.linkPoolEnabled(for: self.items[index]) {
                 self.startDrivePreparation(id, alternateLink: true, previousFailure: failure.localizedDescription,
                                            refreshURL: transfer.sessionRefreshURL)
             } else if let failure {

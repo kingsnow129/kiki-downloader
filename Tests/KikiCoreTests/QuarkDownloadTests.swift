@@ -396,6 +396,9 @@ private struct ShareFixture {
         self.service = service
         manager = DownloadManager(stateDirectory: self.root.appendingPathComponent("state"))
         manager.directory = self.root
+        var linkPoolSettings = manager.networkSettings
+        linkPoolSettings.linkPoolEnabled = true
+        manager.setNetworkSettings(linkPoolSettings)
         manager.cloudAccountLookup = { id in
             id == "original" ? CloudAccount(id: id, name: "Original", cookies: [], provider: provider) : nil
         }
