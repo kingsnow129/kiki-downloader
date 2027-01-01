@@ -1229,8 +1229,8 @@ struct ContentView: View {
                         Button("下载全部") { downloadShares(nil) }
                             .disabled(share.shareReference == nil || share.shareEntries.isEmpty || share.shareLoading)
                             .buttonStyle(DownloadSecondaryButtonStyle())
-                        Button("获取直链") {}
-                            .disabled(true)
+                        Button("获取直链") { exportShareDirectLinks(share.selectedEntries) }
+                            .disabled(share.shareReference == nil || share.selectedEntries.isEmpty || share.shareLoading)
                             .buttonStyle(DownloadSecondaryButtonStyle())
                     }
                 }
@@ -1424,7 +1424,7 @@ struct ContentView: View {
                             .disabled(drive.accountID == nil || drive.entries.isEmpty || drive.loading)
                             .buttonStyle(DownloadSecondaryButtonStyle())
                     }
-                    Button("获取直链") {}
+                    Button("获取直链（个人网盘暂不支持）") {}
                         .disabled(true)
                         .buttonStyle(DownloadSecondaryButtonStyle())
                 }
@@ -1651,6 +1651,73 @@ struct ContentView: View {
         }
         .padding(20)
         .frame(width: 520, height: 420)
+    }
+
+    private func exportShareDirectLinks(_ selection: Set<String>) {
+        guard !share.shareLoading, let reference = share.shareReference, let token = share.shareToken,
+              let directory = share.sharePath.last, let client = share.shareClient else {
+            share.shareError = "分享不可用，请重新解析。"
+            return
+        }
+        guard let downloadClient = client as? any CloudDownloadService else {
+            share.shareError = "此网盘暂不支持导出直链。"
+            return
+        }
+        let hasAccount: Bool
+        if let accountID = share.shareAccountID {
+            hasAccount = cloudAccounts.accounts.contains { $0.id == accountID && $0.cloud == reference.cloud }
+        } else {
+            hasAccount = cloudAccounts.account(for: reference.cloud) != nil
+        }
+        guard hasAccount else {
+            share.shareError = cloudAccounts.error ?? "获取直链前请先在“账号”中登录\(reference.cloud.title)账号。"
+            return
+        }
+        let entries = shareEntriesForDownload(share.shareEntries, selection: selection)
+        guard !entries.isEmpty else {
+            share.shareError = "请选择至少一个文件。"
+            return
+        }
+        cancelShareRequest()
+        let requestID = share.shareRequestID
+        let accountRevision = cloudAccounts.revision
+        share.shareLoading = true
+        share.shareError = nil
+        share.shareNotice = nil
+        share.shareRequest = Task { @MainActor in
+            do {
+                let files = try await collectShareFiles(entries, directoryID: directory.id) {
+                    try await client.list(share: reference, token: token, directory: $0)
+                }
+                guard !Task.isCancelled, share.shareRequestID == requestID,
+                      cloudAccounts.revision == accountRevision else { return }
+                guard !files.isEmpty else {
+                    share.shareLoading = false
+                    share.shareError = "选中的文件夹中没有可导出直链的文件。"
+                    return
+                }
+                var links: [URL] = []
+                for file in files {
+                    let source = try await downloadClient.source(share: reference, directory: file.directoryID,
+                                                                fileID: file.entry.id)
+                    links.append(try await downloadClient.directLink(source: source))
+                }
+                guard !Task.isCancelled, share.shareRequestID == requestID,
+                      cloudAccounts.revision == accountRevision else { return }
+                let text = links.map(\.absoluteString).joined(separator: "\n")
+                NSPasteboard.general.clearContents()
+                guard NSPasteboard.general.setString(text, forType: .string) else {
+                    throw CloudError.requestFailed("无法写入系统剪贴板。")
+                }
+                share.shareLoading = false
+                share.shareNotice = "已复制 \(links.count) 条直链。"
+            } catch {
+                guard !Task.isCancelled, share.shareRequestID == requestID,
+                      cloudAccounts.revision == accountRevision else { return }
+                share.shareLoading = false
+                share.shareError = "无法获取直链：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func downloadShares(_ selection: Set<String>?) {
