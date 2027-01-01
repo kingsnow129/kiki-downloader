@@ -1,7 +1,6 @@
 import AppKit
 import Combine
 import Foundation
-import CryptoKit
 import KikiCore
 
 enum DownloadStatus: String, Codable {
@@ -125,7 +124,6 @@ struct DownloadItem: Identifiable, Codable {
     var spaceNotice: String?
     var retryNotice: String?
     var retryNotBefore: Date?
-    var linkPoolEnabled: Bool?
     var cloudShare: CloudShareDownloadState?
     var cloudDrive: CloudDriveDownloadState?
 
@@ -184,6 +182,8 @@ private final class Transfer {
     var playbackProbeAttempted = false
     var playbackPromotion: CloudPlaybackPromotion?
     var providerConnectionLimit = Int.max
+    var pendingRateCallbacks = 0
+    var deferredCompletion: (URLSession, URLSessionTask, Error?)?
 
     init(task: URLSessionDataTask, partialURL: URL, offset: Int64, hadPartial: Bool,
          validator: String?, isProbe: Bool, cloudCookies: CloudCookieJar?, usedAlternateLink: Bool,
@@ -266,6 +266,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private let stateDirectory: URL
     private let writeBufferBudget = WriteBufferBudget(megabytes: 0)
+    private let rateLimiter = GlobalDownloadRateLimiter()
     private var storageAvailable = true
     private var transfers: [UUID: Transfer] = [:]
     private var parallelTransfers: [UUID: (token: UUID, transfer: ParallelTransfer)] = [:]
@@ -600,7 +601,7 @@ final class DownloadManager: NSObject, ObservableObject {
             try JSONEncoder().encode(value).write(to: networkSettingsURL, options: .atomic)
             let proxyChanged = networkSettings.followSystemProxy != value.followSystemProxy
             networkSettings = value
-            GlobalDownloadRateLimiter.shared.setRate(value.maxTotalSpeedBytesPerSecond)
+            rateLimiter.setRate(value.maxTotalSpeedBytesPerSecond)
             writeBufferBudget.setPlannedTasks(value.simultaneousTasks)
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
             if proxyChanged {
@@ -619,7 +620,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func loadNetworkSettings() {
         guard FileManager.default.fileExists(atPath: networkSettingsURL.path) else {
             UserDefaults.standard.set(networkSettings.followSystemProxy, forKey: "kiki.followSystemProxy")
-            GlobalDownloadRateLimiter.shared.setRate(networkSettings.maxTotalSpeedBytesPerSecond)
+            rateLimiter.setRate(networkSettings.maxTotalSpeedBytesPerSecond)
             return
         }
         do {
@@ -629,11 +630,11 @@ final class DownloadManager: NSObject, ObservableObject {
             networkSettings = value
             writeBufferBudget.setPlannedTasks(value.simultaneousTasks)
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
-            GlobalDownloadRateLimiter.shared.setRate(value.maxTotalSpeedBytesPerSecond)
+            rateLimiter.setRate(value.maxTotalSpeedBytesPerSecond)
         } catch {
             networkSettings = NetworkDownloadSettings()
             UserDefaults.standard.set(networkSettings.followSystemProxy, forKey: "kiki.followSystemProxy")
-            GlobalDownloadRateLimiter.shared.setRate(networkSettings.maxTotalSpeedBytesPerSecond)
+            rateLimiter.setRate(networkSettings.maxTotalSpeedBytesPerSecond)
         }
     }
 
@@ -671,6 +672,7 @@ final class DownloadManager: NSObject, ObservableObject {
         items[index].status = .pausing
         if let transfer = transfers[id] {
             transfer.task.cancel()
+            rateLimiter.cancel(transfer.task)
         } else if let parallel = parallelTransfers[id] {
             parallel.transfer.pause()
         } else if sharePreparations[id] != nil {
@@ -773,6 +775,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if items[index].status == .downloading, let transfer = transfers[id] {
             items[index].status = .cancelling
             transfer.task.cancel()
+            rateLimiter.cancel(transfer.task)
         } else if items[index].status == .downloading, let parallel = parallelTransfers[id] {
             items[index].status = .cancelling
             parallel.transfer.cancel()
@@ -1025,7 +1028,6 @@ final class DownloadManager: NSObject, ObservableObject {
             diskReservations[id] = DiskReservation(media: media,
                                                    connectionLimit: media.isHDD ? networkSettings.hddConnectionLimit : nil)
             queuedDiskMedia[id] = nil
-            items[index].linkPoolEnabled = networkSettings.linkPoolEnabled
             items[index].status = .downloading
             guard saveOrReport() else {
                 items[index].status = .paused
@@ -1054,10 +1056,6 @@ final class DownloadManager: NSObject, ObservableObject {
             throw DownloadPerformanceError.diskReservationUnavailable
         }
         return min(requested, reservation.connectionLimit ?? requested)
-    }
-
-    private func linkPoolEnabled(for item: DownloadItem) -> Bool {
-        item.linkPoolEnabled == true && [.quark, .uc].contains(item.cloud)
     }
 
     @discardableResult
@@ -2085,6 +2083,7 @@ final class DownloadManager: NSObject, ObservableObject {
                                         cloudCookies: cloudCookies, requestURL: requestURL, usedCachedLink: usedCachedLink,
                                         usedAlternateLink: usedAlternateLink, connectionLimit: limit,
                                         bufferBudget: writeBufferBudget,
+                                        rateLimiter: rateLimiter,
                                         bufferMegabytes: downloadStorageSettings.bufferMegabytes,
                                         progress: { [weak self] received in
             guard let self, self.parallelTransfers[id]?.token == token,
@@ -2250,11 +2249,9 @@ final class DownloadManager: NSObject, ObservableObject {
                     items[index].status = .failed
                     items[index].error = "\(message)网盘未完成文件已保留。"
                     _ = saveOrReport()
-                } else if items[index].cloudShare?.phase == .copied, !usedAlternate,
-                          linkPoolEnabled(for: items[index]) {
+                } else if items[index].cloudShare?.phase == .copied, !usedAlternate {
                     startSharePreparation(id, alternateLink: true, previousFailure: message, refreshURL: refreshURL)
-                } else if items[index].cloudDrive != nil, !usedAlternate,
-                          linkPoolEnabled(for: items[index]) {
+                } else if items[index].cloudDrive != nil, !usedAlternate {
                     startDrivePreparation(id, alternateLink: true, previousFailure: message, refreshURL: refreshURL)
                 } else {
                     items[index].status = .failed
@@ -2372,48 +2369,6 @@ final class DownloadManager: NSObject, ObservableObject {
         try output.synchronize()
         try output.close()
         closed = true
-    }
-
-    private static func strictVerifyFile(item: DownloadItem) throws -> String {
-        let partial = item.partialURL
-        guard FileManager.default.fileExists(atPath: partial.path) else {
-            throw DownloadFailure.invalidPartial
-        }
-        let attributes = try FileManager.default.attributesOfItem(atPath: partial.path)
-        guard let size = attributes[.size] as? NSNumber else {
-            throw DownloadFailure.invalidPartial
-        }
-        guard item.expected == 0 || size.int64Value == item.expected else {
-            throw DownloadFailure.invalidPartial
-        }
-
-        if let segments = item.segments, item.sharedStorage == true {
-            let ranges = try SharedParallelStorage.readRanges(item: item, segments: segments)
-            let merged = ranges.sorted { $0.start < $1.start }.reduce([StoredRange]()) { result, range in
-                var result = result
-                if let last = result.last, last.end + 1 >= range.start {
-                    result[result.count - 1] = StoredRange(start: last.start,
-                                                           end: max(last.end, range.end))
-                } else {
-                    result.append(range)
-                }
-                return result
-            }
-            guard merged.count == 1, merged[0].start == 0, merged[0].end == item.expected - 1 else {
-                throw DownloadFailure.invalidPartial
-            }
-        }
-
-        let handle = try FileHandle(forReadingFrom: partial)
-        defer { try? handle.close() }
-        var digest = SHA256()
-        var read: Int64 = 0
-        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
-            digest.update(data: data)
-            read += Int64(data.count)
-        }
-        guard read == size.int64Value else { throw DownloadFailure.invalidPartial }
-        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func index(for id: UUID) -> Int? { items.firstIndex { $0.id == id } }
@@ -2625,7 +2580,6 @@ extension DownloadManager: URLSessionDataDelegate {
         var current: (UUID, Transfer)?
         DispatchQueue.main.sync { current = self.transfer(for: dataTask) }
         guard let (id, transfer) = current, transfer.failure == nil else { return }
-        GlobalDownloadRateLimiter.shared.suspendUntilAllowed(data.count)
         do {
             guard let file = transfer.file else { throw DownloadFailure.invalidPartial }
             try file.write(contentsOf: data)
@@ -2642,6 +2596,20 @@ extension DownloadManager: URLSessionDataDelegate {
                     self.items[index].received = received
                 }
             }
+            guard !rateLimiter.consumeIfAvailable(data.count) else { return }
+            dataTask.suspend()
+            transfer.pendingRateCallbacks += 1
+            rateLimiter.wait(for: dataTask, bytes: data.count) { [weak self, weak transfer] allowed in
+                session.delegateQueue.addOperation {
+                    guard let self, let transfer else { return }
+                    transfer.pendingRateCallbacks -= 1
+                    if allowed, dataTask.state == .suspended { dataTask.resume() }
+                    if transfer.pendingRateCallbacks == 0, let deferred = transfer.deferredCompletion {
+                        transfer.deferredCompletion = nil
+                        self.urlSession(deferred.0, task: deferred.1, didCompleteWithError: deferred.2)
+                    }
+                }
+            }
         } catch {
             transfer.failure = error
             dataTask.cancel()
@@ -2652,6 +2620,12 @@ extension DownloadManager: URLSessionDataDelegate {
         var current: (UUID, Transfer)?
         DispatchQueue.main.sync { current = self.transfer(for: task) }
         guard let (id, transfer) = current else { return }
+        if transfer.pendingRateCallbacks > 0 {
+            // URLSession may complete before the rate-limited callbacks are released.
+            transfer.deferredCompletion = (session, task, error)
+            if error != nil { rateLimiter.cancel(task) }
+            return
+        }
         do {
             try transfer.file?.synchronize()
             try transfer.file?.close()
@@ -2716,13 +2690,11 @@ extension DownloadManager: URLSessionDataDelegate {
                 NSLog("%@免转存下载失败（%@，%ld），尝试转存。", self.items[index].cloud.title, failure.domain, failure.code)
                 self.startShareFallback(id)
             } else if let failure, self.items[index].cloudShare?.phase == .copied,
-                      transfer.status412, !transfer.usedAlternateLink,
-                      self.linkPoolEnabled(for: self.items[index]) {
+                      transfer.status412, !transfer.usedAlternateLink {
                 self.startSharePreparation(id, alternateLink: true, previousFailure: failure.localizedDescription,
                                            refreshURL: transfer.sessionRefreshURL)
             } else if let failure, self.items[index].cloudDrive != nil,
-                      transfer.status412, !transfer.usedAlternateLink,
-                      self.linkPoolEnabled(for: self.items[index]) {
+                      transfer.status412, !transfer.usedAlternateLink {
                 self.startDrivePreparation(id, alternateLink: true, previousFailure: failure.localizedDescription,
                                            refreshURL: transfer.sessionRefreshURL)
             } else if let failure {
@@ -2763,35 +2735,15 @@ extension DownloadManager: URLSessionDataDelegate {
     private func finishDownload(_ id: UUID) {
         guard let index = index(for: id) else { return }
         if downloadStorageSettings.strictVerify {
-            items[index].status = .finishing
-            items[index].notice = "正在进行严格校验（长度、分片覆盖及 SHA-256）…"
+            items[index].status = .paused
+            items[index].error = "严格校验尚未接入可信来源哈希，未保存完成文件。请在设置中关闭严格校验后继续。"
             _ = saveOrReport()
-            let item = items[index]
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let result = Result { try Self.strictVerifyFile(item: item) }
-                DispatchQueue.main.async {
-                    guard let self, let current = self.index(for: id),
-                          self.items[current].status == .finishing,
-                          self.items[current].id == id else { return }
-                    switch result {
-                    case .success(let digest):
-                        self.items[current].notice = "严格校验通过（长度、分片覆盖及 SHA-256）。"
-                        self.finishVerifiedDownload(id, digest: digest)
-                    case .failure(let error):
-                        self.items[current].status = .paused
-                        self.items[current].error = "严格校验失败：\(error.localizedDescription)"
-                        _ = self.saveOrReport()
-                        if self.isPreparingToQuit { self.terminationError = self.items[current].error }
-                        self.finishTerminationIfReady()
-                    }
-                }
-            }
-        } else {
-            finishVerifiedDownload(id, digest: nil)
+            return
         }
+        finishVerifiedDownload(id)
     }
 
-    private func finishVerifiedDownload(_ id: UUID, digest: String?) {
+    private func finishVerifiedDownload(_ id: UUID) {
         guard let index = index(for: id) else { return }
         do {
             var suffix = 0

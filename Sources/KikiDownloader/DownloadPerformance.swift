@@ -2,45 +2,94 @@ import Foundation
 import CFNetwork
 
 final class GlobalDownloadRateLimiter {
-    static let shared = GlobalDownloadRateLimiter()
-
-    private let lock = NSLock()
-    private var rate: Int64 = 0
-    private var tokens: Double = 0
-    private var capacity: Double = 0
-    private var lastUpdate = Date.timeIntervalSinceReferenceDate
-
-    func setRate(_ bytesPerSecond: Int64) {
-        lock.lock()
-        rate = max(0, bytesPerSecond)
-        capacity = Double(rate) * 1.5
-        tokens = 0
-        lastUpdate = Date.timeIntervalSinceReferenceDate
-        lock.unlock()
+    private struct Waiter {
+        let task: ObjectIdentifier
+        var remaining: Double
+        let completion: (Bool) -> Void
     }
 
-    func suspendUntilAllowed(_ byteCount: Int) {
-        guard byteCount > 0 else { return }
-        while true {
-            var waitMilliseconds = 0
-            lock.lock()
-            if rate <= 0 {
-                lock.unlock()
-                return
+    private let queue = DispatchQueue(label: "kiki.download-rate-limiter")
+    private var rate: Int64 = 0
+    private var tokens: Double = 0
+    private var lastUpdate = ProcessInfo.processInfo.systemUptime
+    private var waiters: [Waiter] = []
+    private var timer: DispatchSourceTimer?
+
+    func consumeIfAvailable(_ byteCount: Int) -> Bool {
+        queue.sync {
+            refill()
+            guard rate > 0 else { return true }
+            guard waiters.isEmpty, tokens >= Double(byteCount) else { return false }
+            tokens -= Double(byteCount)
+            return true
+        }
+    }
+
+    func setRate(_ bytesPerSecond: Int64) {
+        queue.sync {
+            self.refill()
+            let newRate = max(0, bytesPerSecond)
+            guard self.rate != newRate else { return }
+            self.rate = newRate
+            self.tokens = min(self.tokens, Double(newRate) * 1.5)
+            self.drain()
+        }
+    }
+
+    func wait(for task: URLSessionTask, bytes: Int, completion: @escaping (Bool) -> Void) {
+        let id = ObjectIdentifier(task)
+        queue.async {
+            self.waiters.append(Waiter(task: id, remaining: Double(max(0, bytes)), completion: completion))
+            self.drain()
+        }
+    }
+
+    func cancel(_ task: URLSessionTask) {
+        let id = ObjectIdentifier(task)
+        queue.async {
+            let cancelled = self.waiters.filter { $0.task == id }
+            self.waiters.removeAll { $0.task == id }
+            cancelled.forEach { $0.completion(false) }
+            self.drain()
+        }
+    }
+
+    private func refill() {
+        let now = ProcessInfo.processInfo.systemUptime
+        tokens = min(Double(rate) * 1.5, tokens + max(0, now - lastUpdate) * Double(rate))
+        lastUpdate = now
+    }
+
+    private func drain() {
+        refill()
+        if rate == 0 {
+            let ready = waiters
+            waiters.removeAll()
+            ready.forEach { $0.completion(true) }
+        } else if !waiters.isEmpty {
+            let remainingCount = waiters.filter { $0.remaining > 0 }.count
+            let share = remainingCount > 0 ? tokens / Double(remainingCount) : 0
+            for index in waiters.indices {
+                let amount = min(waiters[index].remaining, share)
+                waiters[index].remaining -= amount
+                tokens -= amount
             }
-            let now = Date.timeIntervalSinceReferenceDate
-            let elapsed = max(0, now - lastUpdate)
-            tokens = min(capacity, tokens + elapsed * Double(rate))
-            lastUpdate = now
-            if tokens >= Double(byteCount) {
-                tokens -= Double(byteCount)
-                lock.unlock()
-                return
+            // Retain a small burst so each callback does not suspend the task again.
+            if waiters.allSatisfy({ $0.remaining <= 0 }), tokens >= Double(rate) * 0.25 {
+                let ready = waiters
+                waiters.removeAll()
+                ready.forEach { $0.completion(true) }
             }
-            let need = Double(byteCount) - tokens
-            waitMilliseconds = max(1, min(50, Int(need * 1000 / Double(rate))))
-            lock.unlock()
-            Thread.sleep(forTimeInterval: Double(waitMilliseconds) / 1000)
+        }
+        if waiters.isEmpty {
+            timer?.cancel()
+            timer = nil
+        } else if timer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
+            timer.setEventHandler { [weak self] in self?.drain() }
+            self.timer = timer
+            timer.resume()
         }
     }
 }
@@ -288,6 +337,21 @@ struct DownloadStorageSettings: Codable, Equatable {
     var bufferMegabytes = 0
     var autoClean = true
     var strictVerify = false
+
+    init(bufferMegabytes: Int = 0, autoClean: Bool = true, strictVerify: Bool = false) {
+        self.bufferMegabytes = bufferMegabytes
+        self.autoClean = autoClean
+        self.strictVerify = strictVerify
+    }
+
+    enum CodingKeys: String, CodingKey { case bufferMegabytes, autoClean, strictVerify }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bufferMegabytes = try container.decode(Int.self, forKey: .bufferMegabytes)
+        autoClean = try container.decode(Bool.self, forKey: .autoClean)
+        strictVerify = try container.decodeIfPresent(Bool.self, forKey: .strictVerify) ?? false
+    }
 
     var isValid: Bool { [0, 64, 128, 256, 512].contains(bufferMegabytes) }
 }

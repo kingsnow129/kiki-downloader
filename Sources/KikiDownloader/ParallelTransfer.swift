@@ -36,6 +36,8 @@ private final class SegmentTransfer {
     var lastSync: Int64
     var file: FileHandle?
     var reprioritized = false
+    var pendingRateCallbacks = 0
+    var deferredCompletion: (URLSession, URLSessionTask, Error?)?
 
     init(task: URLSessionDataTask, index: Int, start: Int64, end: Int64, written: Int64) {
         self.task = task
@@ -57,6 +59,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private let usedAlternateLink: Bool
     private let connectionLimit: Int
     private let bufferBudget: WriteBufferBudget?
+    private let rateLimiter: GlobalDownloadRateLimiter
     private let bufferMegabytes: Int
     private let progress: (Int64) -> Void
     private let completed: (ParallelResult) -> Void
@@ -78,7 +81,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
          configuration: URLSessionConfiguration = .default,
          cloudCookies: CloudCookieJar? = nil, requestURL: URL? = nil, usedCachedLink: Bool = false,
          usedAlternateLink: Bool = false, connectionLimit: Int = 4,
-         bufferBudget: WriteBufferBudget? = nil, bufferMegabytes: Int = 0,
+         bufferBudget: WriteBufferBudget? = nil, rateLimiter: GlobalDownloadRateLimiter,
+         bufferMegabytes: Int = 0,
          progress: @escaping (Int64) -> Void, completed: @escaping (ParallelResult) -> Void) {
         self.item = item
         self.segments = segments
@@ -89,6 +93,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         self.usedAlternateLink = usedAlternateLink
         self.connectionLimit = connectionLimit
         self.bufferBudget = bufferBudget
+        self.rateLimiter = rateLimiter
         self.bufferMegabytes = bufferMegabytes
         self.progress = progress
         self.completed = completed
@@ -321,7 +326,10 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         } else if stopping == nil {
             stopping = reason
         }
-        for transfer in active.values { transfer.task.cancel() }
+        for transfer in active.values {
+            transfer.task.cancel()
+            rateLimiter.cancel(transfer.task)
+        }
         if active.isEmpty { finish(stopping ?? reason) }
     }
 
@@ -517,7 +525,6 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard let transfer = active[dataTask.taskIdentifier], stopping == nil else { return }
-        GlobalDownloadRateLimiter.shared.suspendUntilAllowed(data.count)
         do {
             let remaining = sharedStorage != nil
                 ? transfer.end - transfer.start + 1 - transfer.written
@@ -542,6 +549,20 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 lastUpdate = Date()
                 notifyProgress()
             }
+            guard !rateLimiter.consumeIfAvailable(data.count) else { return }
+            dataTask.suspend()
+            transfer.pendingRateCallbacks += 1
+            rateLimiter.wait(for: dataTask, bytes: data.count) { [weak self, weak transfer] allowed in
+                self?.queue.addOperation {
+                    guard let self, let transfer else { return }
+                    transfer.pendingRateCallbacks -= 1
+                    if allowed, dataTask.state == .suspended { dataTask.resume() }
+                    if transfer.pendingRateCallbacks == 0, let deferred = transfer.deferredCompletion {
+                        transfer.deferredCompletion = nil
+                        self.urlSession(deferred.0, task: deferred.1, didCompleteWithError: deferred.2)
+                    }
+                }
+            }
         } catch {
             if sharedStorage != nil { storageFailure = true }
             stopAll(.failed(error.localizedDescription))
@@ -550,6 +571,11 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let transfer = active[task.taskIdentifier] else { return }
+        if transfer.pendingRateCallbacks > 0 {
+            transfer.deferredCompletion = (session, task, error)
+            if error != nil { rateLimiter.cancel(task) }
+            return
+        }
         do {
             try transfer.file?.synchronize()
             try transfer.file?.close()

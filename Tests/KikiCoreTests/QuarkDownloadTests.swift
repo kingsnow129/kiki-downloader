@@ -71,6 +71,14 @@ private final class PlaybackCloudProtocol: URLProtocol {
     private let lock = NSLock()
     private var stopped = false
     private static let total = 16 * 1024 * 1024
+    static let expectedData: Data = {
+        var data = Data((0..<256).map { UInt8($0) })
+        while data.count < total {
+            let copy = data
+            data.append(copy)
+        }
+        return data
+    }()
 
     static func recordedRanges() -> [String] {
         lock.lock()
@@ -348,7 +356,9 @@ private actor FakeShareService: CloudDownloadService {
         guard fileID == "copied-file" || fileID == "shared-file" else { throw CloudError.invalidResponse }
         switch alternateMode {
         case .same: return try await storedLink(fileID: fileID)
-        case .success: return URL(string: "https://\(assetHost)/copied")!
+        case .success:
+            let path = playbackPath == "/playback-rejected" ? "/playback" : "/copied"
+            return URL(string: "https://\(assetHost)\(path)")!
         case .rejected: return URL(string: "https://\(assetHost)/rejected?alternate=1")!
         case .error: throw CloudServiceError.http(503, nil)
         }
@@ -396,9 +406,6 @@ private struct ShareFixture {
         self.service = service
         manager = DownloadManager(stateDirectory: self.root.appendingPathComponent("state"))
         manager.directory = self.root
-        var linkPoolSettings = manager.networkSettings
-        linkPoolSettings.linkPoolEnabled = true
-        manager.setNetworkSettings(linkPoolSettings)
         manager.cloudAccountLookup = { id in
             id == "original" ? CloudAccount(id: id, name: "Original", cookies: [], provider: provider) : nil
         }
@@ -1005,7 +1012,7 @@ struct QuarkDownloadTests {
         #expect(finished.status == .completed, "\(finished.error ?? "")")
         let bytes = try Data(contentsOf: #require(finished.destination))
         #expect(bytes.count == size)
-        #expect(bytes.enumerated().allSatisfy { $0.element == UInt8($0.offset % 256) })
+        #expect(bytes == PlaybackCloudProtocol.expectedData)
     }
 
     @Test(arguments: ["/playback-no-range", "/playback-wrong-range"])
@@ -2022,12 +2029,15 @@ struct QuarkDownloadTests {
         #expect(await service.beginCalls == 2)
     }
 
-    @Test @MainActor
-    func storedDownload412UsesAlternateLinkWithoutAnotherTransfer() async throws {
+    @Test(arguments: [false, true]) @MainActor
+    func storedDownload412UsesAlternateLinkWithoutAnotherTransfer(legacyLinkPoolSetting: Bool) async throws {
         let service = FakeShareService()
         await service.configure(directFailure: true, rejectStoredDownload: true, alternateMode: .success)
         let f = try ShareFixture(service: service)
         defer { try? FileManager.default.removeItem(at: f.root) }
+        var settings = f.manager.networkSettings
+        settings.linkPoolEnabled = legacyLinkPoolSetting
+        f.manager.setNetworkSettings(settings)
         let id = try f.add()
         let item = try await f.wait(id) {
             $0.status == .failed || ($0.status == .completed && $0.cloudShare?.copiedFileID == nil)
@@ -2036,6 +2046,40 @@ struct QuarkDownloadTests {
         #expect(await service.alternateCalls == 1)
         #expect(await service.beginCalls == 1)
         #expect(await service.deletedIDs == ["copied-file"])
+    }
+
+    @Test(arguments: [false, true], [false, true]) @MainActor
+    func parallel412UsesAlternateLink(ownDrive: Bool, legacyLinkPoolSetting: Bool) async throws {
+        let service = FakeShareService()
+        await service.configure(directFailure: true, alternateMode: .success)
+        await service.usePlaybackPath("/playback-rejected")
+        let size: Int64 = 16 * 1024 * 1024
+        let fixture = try ShareFixture(service: service, size: size, name: "video.mp4")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [PlaybackCloudProtocol.self]
+            return configuration
+        }
+        var settings = fixture.manager.networkSettings
+        settings.linkPoolEnabled = legacyLinkPoolSetting
+        fixture.manager.setNetworkSettings(settings)
+        let id: UUID
+        if ownDrive {
+            #expect(fixture.manager.addDriveFiles(
+                [CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])],
+                accountID: "original"
+            ))
+            id = try #require(fixture.manager.items.first?.id)
+        } else {
+            id = try fixture.add()
+        }
+        let finished = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(finished.status == .completed, "\(finished.error ?? "")")
+        #expect(await service.alternateCalls == 1)
+        let bytes = try Data(contentsOf: #require(finished.destination))
+        #expect(bytes.count == size)
+        #expect(bytes == PlaybackCloudProtocol.expectedData)
     }
 
     @Test(arguments: ["rejected", "error"]) @MainActor

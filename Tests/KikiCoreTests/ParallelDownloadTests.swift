@@ -4,16 +4,191 @@ import Testing
 
 struct ParallelDownloadTests {
     @Test
-    func globalRateLimiterSharesBurstAndRefillsRate() {
+    func globalRateLimiterSharesRateAndHandlesLargeCallbacks() async {
         let limiter = GlobalDownloadRateLimiter()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let first = session.dataTask(with: URL(string: "https://example.test/first")!)
+        let second = session.dataTask(with: URL(string: "https://example.test/second")!)
         limiter.setRate(10_000)
-        let started = Date()
-        limiter.suspendUntilAllowed(15_000)
-        limiter.suspendUntilAllowed(10_000)
-        let elapsed = Date().timeIntervalSince(started)
+        let started = ProcessInfo.processInfo.systemUptime
+        async let a: Bool = withCheckedContinuation { continuation in
+            limiter.wait(for: first, bytes: 15_000) { continuation.resume(returning: $0) }
+        }
+        async let b: Bool = withCheckedContinuation { continuation in
+            limiter.wait(for: second, bytes: 10_000) { continuation.resume(returning: $0) }
+        }
+        let results = await (a, b)
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        #expect(results.0 && results.1)
         #expect(elapsed >= 1.8)
-        #expect(elapsed < 5.0)
-        limiter.setRate(0)
+        #expect(elapsed < 8.0)
+    }
+
+    @Test
+    func globalRateLimiterReleasesCancelledAndUnlimitedRequests() async {
+        let limiter = GlobalDownloadRateLimiter()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let cancelled = session.dataTask(with: URL(string: "https://example.test/cancel")!)
+        let unlimited = session.dataTask(with: URL(string: "https://example.test/unlimited")!)
+        limiter.setRate(1)
+        async let cancelledResult: Bool = withCheckedContinuation { continuation in
+            limiter.wait(for: cancelled, bytes: 10_000) { continuation.resume(returning: $0) }
+            limiter.cancel(cancelled)
+        }
+        #expect(await !cancelledResult)
+        async let unlimitedResult: Bool = withCheckedContinuation { continuation in
+            limiter.wait(for: unlimited, bytes: 10_000) { continuation.resume(returning: $0) }
+            limiter.setRate(0)
+        }
+        #expect(await unlimitedResult)
+    }
+
+    @Test @MainActor
+    func rateLimitWorksWithHTTPAndParallelPauseResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let server = Process()
+        let output = Pipe()
+        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        server.arguments = ["-u", "-c", """
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                total = 4194304 if self.path == '/range' else 6291456 if self.path == '/speed' else 60000
+                header = self.headers.get('Range', '')
+                if self.path == '/range' and header.startswith('bytes='):
+                    start, end = map(int, header[6:].split('-'))
+                    self.send_response(206)
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
+                    self.send_header('ETag', '"v1"')
+                else:
+                    start, end = 0, total - 1
+                    self.send_response(200)
+                self.send_header('Content-Length', str(end - start + 1))
+                self.end_headers()
+                try:
+                    self.wfile.write(b'x' * (end - start + 1))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            def log_message(self, format, *args): pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        print(server.server_port, flush=True)
+        server.serve_forever()
+        """]
+        server.standardOutput = output
+        try server.run()
+        defer { server.terminate(); server.waitUntilExit() }
+        var line = Data()
+        while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty, byte != Data([10]) {
+            line.append(byte)
+        }
+        let port = try #require(Int(String(decoding: line, as: UTF8.self)))
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        manager.directory = root
+        manager.setDiskMedia(.ssd)
+        var settings = manager.networkSettings
+        settings.maxTotalSpeedBytesPerSecond = 50_000
+        manager.setNetworkSettings(settings)
+        let started = ProcessInfo.processInfo.systemUptime
+        #expect(manager.add("http://127.0.0.1:\(port)/first"))
+        #expect(manager.add("http://127.0.0.1:\(port)/second"))
+        for _ in 0..<1_000 {
+            if manager.items.count == 2, manager.items.allSatisfy({ $0.status == .completed || $0.status == .failed }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(manager.items.allSatisfy { $0.status == .completed })
+        #expect(ProcessInfo.processInfo.systemUptime - started >= 1.7)
+        for item in manager.items {
+            #expect(try Data(contentsOf: #require(item.destination)) == Data(repeating: 120, count: 60_000))
+        }
+
+        settings.maxTotalSpeedBytesPerSecond = 2_097_152
+        manager.setNetworkSettings(settings)
+        let speedStarted = ProcessInfo.processInfo.systemUptime
+        #expect(manager.add("http://127.0.0.1:\(port)/speed"))
+        let speedID = try #require(manager.items.first?.id)
+        for _ in 0..<1_000 {
+            if let item = manager.items.first(where: { $0.id == speedID }),
+               item.status == .completed || item.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let speedItem = try #require(manager.items.first(where: { $0.id == speedID }))
+        let speedElapsed = ProcessInfo.processInfo.systemUptime - speedStarted
+        #expect(speedItem.status == .completed, "\(speedItem.error ?? "")")
+        #expect(speedElapsed >= 2.3 && speedElapsed < 8, "elapsed: \(speedElapsed)")
+        #expect(try Data(contentsOf: #require(speedItem.destination)) == Data(repeating: 120, count: 6_291_456))
+
+        settings.maxTotalSpeedBytesPerSecond = 1_024
+        manager.setNetworkSettings(settings)
+        #expect(manager.add("http://127.0.0.1:\(port)/range"))
+        let id = try #require(manager.items.first?.id)
+        for _ in 0..<1_000 {
+            if let item = manager.items.first(where: { $0.id == id }),
+               item.sharedStorage == true && item.received > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let active = try #require(manager.items.first(where: { $0.id == id }))
+        #expect(active.sharedStorage == true)
+        #expect(active.received > 0)
+        let pauseStarted = ProcessInfo.processInfo.systemUptime
+        manager.pause(id)
+        for _ in 0..<200 {
+            if manager.items.first(where: { $0.id == id })?.status == .paused { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(manager.items.first(where: { $0.id == id })?.status == .paused)
+        #expect(ProcessInfo.processInfo.systemUptime - pauseStarted < 2)
+        settings.maxTotalSpeedBytesPerSecond = 0
+        manager.setNetworkSettings(settings)
+        manager.setDownloadStorageSettings(DownloadStorageSettings(strictVerify: true))
+        manager.resume(id)
+        for _ in 0..<1_000 {
+            if let item = manager.items.first(where: { $0.id == id }),
+               item.status == .paused || item.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let awaiting = try #require(manager.items.first(where: { $0.id == id }))
+        #expect(awaiting.status == .paused, "\(awaiting.error ?? "")")
+        #expect(awaiting.received == 4_194_304)
+        #expect(awaiting.error?.contains("可信来源哈希") == true)
+        let ranges = try SharedParallelStorage.readRanges(item: awaiting, segments: #require(awaiting.segments))
+        #expect(ranges == [StoredRange(start: 0, end: 4_194_304)])
+        manager.setDownloadStorageSettings(DownloadStorageSettings(strictVerify: false))
+        manager.resume(id)
+        for _ in 0..<1_000 {
+            if let item = manager.items.first(where: { $0.id == id }),
+               item.status == .completed || item.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let completed = try #require(manager.items.first(where: { $0.id == id }))
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 120, count: 4_194_304))
+
+        settings.maxTotalSpeedBytesPerSecond = 1_024
+        manager.setNetworkSettings(settings)
+        #expect(manager.add("http://127.0.0.1:\(port)/range"))
+        let cancelledID = try #require(manager.items.first?.id)
+        for _ in 0..<1_000 {
+            if let item = manager.items.first(where: { $0.id == cancelledID }),
+               item.sharedStorage == true && item.received > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let cancelling = try #require(manager.items.first(where: { $0.id == cancelledID }))
+        #expect(cancelling.sharedStorage == true && cancelling.received > 0)
+        let cancelStarted = ProcessInfo.processInfo.systemUptime
+        manager.cancel(cancelledID)
+        for _ in 0..<200 {
+            if manager.items.first(where: { $0.id == cancelledID })?.status == .cancelled { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(manager.items.first(where: { $0.id == cancelledID })?.status == .cancelled)
+        #expect(ProcessInfo.processInfo.systemUptime - cancelStarted < 2)
+        #expect(!FileManager.default.fileExists(atPath: cancelling.partialURL.path))
     }
 
     @Test(arguments: [2, 4, 8]) @MainActor
@@ -451,6 +626,21 @@ struct ParallelDownloadTests {
         let invalid = DownloadManager(stateDirectory: directory)
         #expect(invalid.downloadStorageSettingsError != nil)
         #expect(!invalid.downloadStorageSettings.autoClean)
+    }
+
+    @Test @MainActor
+    func storageSettingsDecodeBeforeStrictVerificationWasAdded() throws {
+        let json = #"{"bufferMegabytes":256,"autoClean":false}"#
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(json.utf8).write(to: directory.appendingPathComponent("download-storage-settings.json"))
+        let manager = DownloadManager(stateDirectory: directory)
+        let settings = manager.downloadStorageSettings
+        #expect(settings.bufferMegabytes == 256)
+        #expect(!settings.autoClean)
+        #expect(!settings.strictVerify)
+        #expect(manager.downloadStorageSettingsError == nil)
     }
 
     @Test

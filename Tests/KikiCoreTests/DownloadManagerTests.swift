@@ -14,15 +14,15 @@ private final class QueuedDownloadMockProtocol: URLProtocol {
         return starts[key, default: 0]
     }
 
-    static func finish(_ key: String) {
+    static func finish(_ key: String, data: Data = Data("content".utf8)) {
         lock.lock()
         let request = pending.removeValue(forKey: key)
         lock.unlock()
         guard let request, let url = request.request.url else { return }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-                                       headerFields: ["Content-Length": "7"])!
+                                       headerFields: ["Content-Length": "\(data.count)"])!
         request.client?.urlProtocol(request, didReceive: response, cacheStoragePolicy: .notAllowed)
-        request.client?.urlProtocol(request, didLoad: Data("content".utf8))
+        request.client?.urlProtocol(request, didLoad: data)
         request.client?.urlProtocolDidFinishLoading(request)
     }
 
@@ -313,7 +313,7 @@ struct DownloadManagerTests {
     }
 
     @Test @MainActor
-    func strictVerificationPersistsAndCompletesDownloadedFile() async throws {
+    func legacyStrictVerificationDoesNotClaimUnverifiedDownloadSucceeded() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let key = UUID().uuidString
@@ -337,32 +337,121 @@ struct DownloadManagerTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         QueuedDownloadMockProtocol.finish(key)
-        let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
-        #expect(item.status == .completed, "\(item.error ?? "")")
-        #expect(item.notice?.contains("严格校验通过") == true)
-        let destination = try #require(item.destination)
-        #expect(try Data(contentsOf: destination) == Data("content".utf8))
+        let item = try await waitFor(manager, id: id) { $0.status == .paused || $0.status == .failed }
+        #expect(item.status == .paused, "\(item.error ?? "")")
+        #expect(item.error?.contains("可信来源哈希") == true)
+        #expect(item.destination == nil)
+        #expect(try Data(contentsOf: item.partialURL) == Data("content".utf8))
+        let restored = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        restored.directory = root
+        restored.downloadSessionConfiguration = manager.downloadSessionConfiguration
+        #expect(restored.downloadStorageSettings.strictVerify)
+        var storage = restored.downloadStorageSettings
+        storage.strictVerify = false
+        restored.setDownloadStorageSettings(storage)
+        restored.resume(id)
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        QueuedDownloadMockProtocol.finish(key)
+        let completed = try await waitFor(restored, id: id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(try Data(contentsOf: #require(completed.destination)) == Data("content".utf8))
     }
 
     @Test @MainActor
-    func linkPoolSettingIsSnapshottedForNewTasks() async throws {
+    func rateLimitAggregatesDownloadsAndCanBeChangedWhileWaiting() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let keys = (0..<2).map { _ in UUID().uuidString }
+        defer {
+            QueuedDownloadMockProtocol.clear(keys)
+            try? FileManager.default.removeItem(at: root)
+        }
         let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
-        var settings = manager.networkSettings
-        settings.linkPoolEnabled = true
-        manager.setNetworkSettings(settings)
         manager.directory = root
-        #expect(manager.add("https://example.test/file"))
+        manager.setDiskMedia(.ssd)
+        manager.downloadSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [QueuedDownloadMockProtocol.self]
+            return configuration
+        }
+        var settings = manager.networkSettings
+        settings.maxTotalSpeedBytesPerSecond = 50_000
+        manager.setNetworkSettings(settings)
+        let otherManager = DownloadManager(stateDirectory: root.appendingPathComponent("other-state"))
+        #expect(otherManager.networkSettings.maxTotalSpeedBytesPerSecond == 0)
+        var ids: [UUID] = []
+        for key in keys {
+            #expect(manager.add("https://queue.example.test/\(key)"))
+            ids.append(try #require(manager.items.first?.id))
+        }
+        for key in keys {
+            for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) == 0 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(QueuedDownloadMockProtocol.startCount(key) == 1)
+        }
+        let data = Data(repeating: 42, count: 60_000)
+        let started = ProcessInfo.processInfo.systemUptime
+        keys.forEach { QueuedDownloadMockProtocol.finish($0, data: data) }
+        for id in ids {
+            let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+            #expect(item.status == .completed, "\(item.error ?? "")")
+            #expect(try Data(contentsOf: #require(item.destination)) == data)
+        }
+        #expect(ProcessInfo.processInfo.systemUptime - started >= 1.7)
+
+        let key = UUID().uuidString
+        defer { QueuedDownloadMockProtocol.clear([key]) }
+        settings.maxTotalSpeedBytesPerSecond = 1
+        manager.setNetworkSettings(settings)
+        #expect(manager.add("https://queue.example.test/\(key)"))
         let id = try #require(manager.items.first?.id)
-        for _ in 0..<100 {
-            if manager.items.first(where: { $0.id == id })?.linkPoolEnabled == true { break }
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) == 0 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(manager.items.first(where: { $0.id == id })?.linkPoolEnabled == true)
-        settings.linkPoolEnabled = false
+        QueuedDownloadMockProtocol.finish(key, data: data)
+        _ = try await waitFor(manager, id: id) { $0.received > 0 }
+        settings.maxTotalSpeedBytesPerSecond = 0
         manager.setNetworkSettings(settings)
-        #expect(manager.items.first(where: { $0.id == id })?.linkPoolEnabled == true)
+        let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+        #expect(item.status == .completed, "\(item.error ?? "")")
+    }
+
+    @Test(arguments: [false, true]) @MainActor
+    func rateLimitedSingleDownloadCanPauseOrCancel(cancel: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let key = UUID().uuidString
+        defer {
+            QueuedDownloadMockProtocol.clear([key])
+            try? FileManager.default.removeItem(at: root)
+        }
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        manager.directory = root
+        manager.downloadSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [QueuedDownloadMockProtocol.self]
+            return configuration
+        }
+        var settings = manager.networkSettings
+        settings.maxTotalSpeedBytesPerSecond = 1
+        manager.setNetworkSettings(settings)
+        #expect(manager.add("https://queue.example.test/\(key)"))
+        let id = try #require(manager.items.first?.id)
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        QueuedDownloadMockProtocol.finish(key, data: Data(repeating: 1, count: 1_000))
+        _ = try await waitFor(manager, id: id) { $0.received > 0 }
+        let started = ProcessInfo.processInfo.systemUptime
+        if cancel { manager.cancel(id) } else { manager.pause(id) }
+        let item = try await waitFor(manager, id: id) {
+            $0.status == .paused || $0.status == .cancelled || $0.status == .failed
+        }
+        #expect(item.status == (cancel ? .cancelled : .paused), "\(item.error ?? "")")
+        #expect(ProcessInfo.processInfo.systemUptime - started < 2)
     }
 
     @Test @MainActor
