@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import CryptoKit
 import KikiCore
 
 enum DownloadStatus: String, Codable {
@@ -598,6 +599,7 @@ final class DownloadManager: NSObject, ObservableObject {
             try JSONEncoder().encode(value).write(to: networkSettingsURL, options: .atomic)
             let proxyChanged = networkSettings.followSystemProxy != value.followSystemProxy
             networkSettings = value
+            GlobalDownloadRateLimiter.shared.setRate(value.maxTotalSpeedBytesPerSecond)
             writeBufferBudget.setPlannedTasks(value.simultaneousTasks)
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
             if proxyChanged {
@@ -616,6 +618,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func loadNetworkSettings() {
         guard FileManager.default.fileExists(atPath: networkSettingsURL.path) else {
             UserDefaults.standard.set(networkSettings.followSystemProxy, forKey: "kiki.followSystemProxy")
+            GlobalDownloadRateLimiter.shared.setRate(networkSettings.maxTotalSpeedBytesPerSecond)
             return
         }
         do {
@@ -625,9 +628,11 @@ final class DownloadManager: NSObject, ObservableObject {
             networkSettings = value
             writeBufferBudget.setPlannedTasks(value.simultaneousTasks)
             UserDefaults.standard.set(value.followSystemProxy, forKey: "kiki.followSystemProxy")
+            GlobalDownloadRateLimiter.shared.setRate(value.maxTotalSpeedBytesPerSecond)
         } catch {
             networkSettings = NetworkDownloadSettings()
             UserDefaults.standard.set(networkSettings.followSystemProxy, forKey: "kiki.followSystemProxy")
+            GlobalDownloadRateLimiter.shared.setRate(networkSettings.maxTotalSpeedBytesPerSecond)
         }
     }
 
@@ -2361,6 +2366,48 @@ final class DownloadManager: NSObject, ObservableObject {
         closed = true
     }
 
+    private static func strictVerifyFile(item: DownloadItem) throws -> String {
+        let partial = item.partialURL
+        guard FileManager.default.fileExists(atPath: partial.path) else {
+            throw DownloadFailure.invalidPartial
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: partial.path)
+        guard let size = attributes[.size] as? NSNumber else {
+            throw DownloadFailure.invalidPartial
+        }
+        guard item.expected == 0 || size.int64Value == item.expected else {
+            throw DownloadFailure.invalidPartial
+        }
+
+        if let segments = item.segments, item.sharedStorage == true {
+            let ranges = try SharedParallelStorage.readRanges(item: item, segments: segments)
+            let merged = ranges.sorted { $0.start < $1.start }.reduce([StoredRange]()) { result, range in
+                var result = result
+                if let last = result.last, last.end + 1 >= range.start {
+                    result[result.count - 1] = StoredRange(start: last.start,
+                                                           end: max(last.end, range.end))
+                } else {
+                    result.append(range)
+                }
+                return result
+            }
+            guard merged.count == 1, merged[0].start == 0, merged[0].end == item.expected - 1 else {
+                throw DownloadFailure.invalidPartial
+            }
+        }
+
+        let handle = try FileHandle(forReadingFrom: partial)
+        defer { try? handle.close() }
+        var digest = SHA256()
+        var read: Int64 = 0
+        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
+            digest.update(data: data)
+            read += Int64(data.count)
+        }
+        guard read == size.int64Value else { throw DownloadFailure.invalidPartial }
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     private func index(for id: UUID) -> Int? { items.firstIndex { $0.id == id } }
 
     private func transfer(for task: URLSessionTask) -> (UUID, Transfer)? {
@@ -2570,6 +2617,7 @@ extension DownloadManager: URLSessionDataDelegate {
         var current: (UUID, Transfer)?
         DispatchQueue.main.sync { current = self.transfer(for: dataTask) }
         guard let (id, transfer) = current, transfer.failure == nil else { return }
+        GlobalDownloadRateLimiter.shared.suspendUntilAllowed(data.count)
         do {
             guard let file = transfer.file else { throw DownloadFailure.invalidPartial }
             try file.write(contentsOf: data)
@@ -2703,6 +2751,37 @@ extension DownloadManager: URLSessionDataDelegate {
     }
 
     private func finishDownload(_ id: UUID) {
+        guard let index = index(for: id) else { return }
+        if downloadStorageSettings.strictVerify {
+            items[index].status = .finishing
+            items[index].notice = "正在进行严格校验（长度、分片覆盖及 SHA-256）…"
+            _ = saveOrReport()
+            let item = items[index]
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let result = Result { try Self.strictVerifyFile(item: item) }
+                DispatchQueue.main.async {
+                    guard let self, let current = self.index(for: id),
+                          self.items[current].status == .finishing,
+                          self.items[current].id == id else { return }
+                    switch result {
+                    case .success(let digest):
+                        self.items[current].notice = "严格校验通过（长度、分片覆盖及 SHA-256）。"
+                        self.finishVerifiedDownload(id, digest: digest)
+                    case .failure(let error):
+                        self.items[current].status = .paused
+                        self.items[current].error = "严格校验失败：\(error.localizedDescription)"
+                        _ = self.saveOrReport()
+                        if self.isPreparingToQuit { self.terminationError = self.items[current].error }
+                        self.finishTerminationIfReady()
+                    }
+                }
+            }
+        } else {
+            finishVerifiedDownload(id, digest: nil)
+        }
+    }
+
+    private func finishVerifiedDownload(_ id: UUID, digest: String?) {
         guard let index = index(for: id) else { return }
         do {
             var suffix = 0

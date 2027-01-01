@@ -517,6 +517,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard let transfer = active[dataTask.taskIdentifier], stopping == nil else { return }
+        GlobalDownloadRateLimiter.shared.suspendUntilAllowed(data.count)
         do {
             let remaining = sharedStorage != nil
                 ? transfer.end - transfer.start + 1 - transfer.written

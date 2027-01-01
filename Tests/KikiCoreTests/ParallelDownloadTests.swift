@@ -3,6 +3,19 @@ import Testing
 @testable import KikiDownloader
 
 struct ParallelDownloadTests {
+    @Test
+    func globalRateLimiterSharesBurstAndRefillsRate() {
+        let limiter = GlobalDownloadRateLimiter()
+        limiter.setRate(10_000)
+        let started = Date()
+        limiter.suspendUntilAllowed(15_000)
+        limiter.suspendUntilAllowed(10_000)
+        let elapsed = Date().timeIntervalSince(started)
+        #expect(elapsed >= 1.8)
+        #expect(elapsed < 5.0)
+        limiter.setRate(0)
+    }
+
     @Test(arguments: [2, 4, 8]) @MainActor
     func playbackPrioritySurvivesPauseAndResume(connections: Int) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -424,11 +437,15 @@ struct ParallelDownloadTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let manager = DownloadManager(stateDirectory: directory)
-        manager.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 256, autoClean: false))
+        manager.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 256, autoClean: false,
+                                                                  strictVerify: true))
         let restored = DownloadManager(stateDirectory: directory)
-        #expect(restored.downloadStorageSettings == DownloadStorageSettings(bufferMegabytes: 256, autoClean: false))
-        restored.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 42, autoClean: true))
-        #expect(restored.downloadStorageSettings == DownloadStorageSettings(bufferMegabytes: 256, autoClean: false))
+        #expect(restored.downloadStorageSettings == DownloadStorageSettings(bufferMegabytes: 256, autoClean: false,
+                                                                            strictVerify: true))
+        restored.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 42, autoClean: true,
+                                                                    strictVerify: false))
+        #expect(restored.downloadStorageSettings == DownloadStorageSettings(bufferMegabytes: 256, autoClean: false,
+                                                                            strictVerify: true))
         #expect(restored.downloadStorageSettingsError != nil)
         try Data("invalid".utf8).write(to: directory.appendingPathComponent("download-storage-settings.json"))
         let invalid = DownloadManager(stateDirectory: directory)

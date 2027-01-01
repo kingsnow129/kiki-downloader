@@ -313,6 +313,38 @@ struct DownloadManagerTests {
     }
 
     @Test @MainActor
+    func strictVerificationPersistsAndCompletesDownloadedFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let key = UUID().uuidString
+        defer {
+            QueuedDownloadMockProtocol.clear([key])
+            try? FileManager.default.removeItem(at: root)
+        }
+        let manager = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
+        manager.directory = root
+        manager.downloadSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [QueuedDownloadMockProtocol.self]
+            return configuration
+        }
+        manager.setDownloadStorageSettings(DownloadStorageSettings(bufferMegabytes: 0,
+                                                                   autoClean: true,
+                                                                   strictVerify: true))
+        #expect(manager.add("https://queue.example.test/\(key)"))
+        let id = try #require(manager.items.first?.id)
+        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        QueuedDownloadMockProtocol.finish(key)
+        let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+        #expect(item.status == .completed, "\(item.error ?? "")")
+        #expect(item.notice?.contains("严格校验通过") == true)
+        let destination = try #require(item.destination)
+        #expect(try Data(contentsOf: destination) == Data("content".utf8))
+    }
+
+    @Test @MainActor
     func mechanicalDiskTasksWaitForSameDiskAndResume() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let diskA = root.appendingPathComponent("a")

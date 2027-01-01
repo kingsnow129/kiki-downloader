@@ -2009,9 +2009,8 @@ struct ContentView: View {
                                     .labelsHidden()
                                     .pickerStyle(.menu)
                                     .frame(width: 180, height: 34)
-                                    .disabled(true)
                                 }
-                                Text("同一机械盘同时运行一个任务，连接上限在任务启动时生效。全局限速尚未接入。")
+                                Text("同一机械盘同时运行一个任务，连接上限在任务启动时生效。全局限速对普通下载、网盘下载和分片下载生效。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -2173,10 +2172,15 @@ struct ContentView: View {
                 HStack(alignment: .top, spacing: 10) {
                     Text("严格校验").frame(width: 70, alignment: .leading)
                     VStack(alignment: .leading, spacing: 6) {
-                        Toggle("下载完成后全量哈希校验", isOn: .constant(false))
+                        Toggle("下载完成后全量校验", isOn: Binding(
+                            get: { manager.downloadStorageSettings.strictVerify },
+                            set: { value in
+                                var settings = manager.downloadStorageSettings
+                                settings.strictVerify = value
+                                manager.setDownloadStorageSettings(settings)
+                            }))
                             .toggleStyle(.checkbox)
-                            .disabled(true)
-                        Text("暂不可用：尚未接入可用于比对的来源哈希。")
+                        Text("全量读取并计算 SHA-256，同时核对文件长度及分片覆盖；当前来源未提供可信哈希，校验不能替代远端哈希比对。")
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }

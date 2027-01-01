@@ -42,6 +42,13 @@ enum CloudWebSessions {
         }
     }
 
+    @available(macOS 14.0, *)
+    static func removePersistentStore(_ id: UUID) async throws {
+        // WebKit's removal callback needs its main run loop initialized first.
+        _ = WKWebsiteDataStore.default()
+        try await WKWebsiteDataStore.remove(forIdentifier: id)
+    }
+
     static func cleanupLater(_ id: UUID, accounts: CloudAccounts, provider: CloudProvider) {
         Task { @MainActor [weak accounts] in
             do { try await Task.sleep(nanoseconds: 1_000_000_000) }
@@ -53,7 +60,7 @@ enum CloudWebSessions {
                   }) else { return }
             do {
                 if #available(macOS 14.0, *) {
-                    try await WKWebsiteDataStore.remove(forIdentifier: id)
+                    try await removePersistentStore(id)
                 } else if provider == .baidu {
                     temporaryBaiduStores[id] = nil
                 } else {

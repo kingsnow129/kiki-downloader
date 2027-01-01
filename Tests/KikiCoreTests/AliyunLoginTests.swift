@@ -42,6 +42,54 @@ private final class AliyunLoginMockProtocol: URLProtocol {
 
 @Suite
 struct AliyunLoginTests {
+    @Test
+    func persistentWebSessionRemovalWorksBeforeWebKitInitialization() throws {
+        guard #available(macOS 14.0, *) else { return }
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let binary = temporary.appendingPathComponent("kiki-web-session-probe-\(UUID().uuidString)")
+        defer {
+            let preferences = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Preferences/\(binary.lastPathComponent).plist")
+            if FileManager.default.fileExists(atPath: preferences.path) {
+                do { try FileManager.default.removeItem(at: preferences) }
+                catch { Issue.record("无法清理测试偏好设置：\(error.localizedDescription)") }
+            }
+        }
+        let log = temporary.appendingPathComponent("output")
+        try Data().write(to: log)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+
+        func run(_ executable: String, _ arguments: [String], timeout: TimeInterval) throws {
+            let process = Process()
+            let finished = DispatchSemaphore(value: 0)
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            process.standardOutput = output
+            process.standardError = output
+            process.terminationHandler = { _ in finished.signal() }
+            try process.run()
+            guard finished.wait(timeout: .now() + timeout) == .success else {
+                if process.isRunning { process.terminate() }
+                throw CloudError.requestFailed("网页登录会话清理测试超时。")
+            }
+            let details = try String(contentsOf: log, encoding: .utf8)
+            try #require(process.terminationStatus == 0, "清理进程失败：\(details)")
+        }
+
+        try run("/usr/bin/xcrun", [
+            "swiftc", "-parse-as-library",
+            root.appendingPathComponent("Sources/KikiDownloader/CloudWebSessions.swift").path,
+            root.appendingPathComponent("Tests/Fixtures/CloudWebSessionCleanupProbe.swift").path,
+            "-o", binary.path
+        ], timeout: 30)
+        try run(binary.path, [], timeout: 15)
+    }
+
     @Test @MainActor
     func isolatedWebSessionsPersistWithoutAWindow() async throws {
         guard #available(macOS 14.0, *) else { return }

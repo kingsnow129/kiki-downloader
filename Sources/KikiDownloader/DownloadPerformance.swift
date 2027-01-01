@@ -1,6 +1,50 @@
 import Foundation
 import CFNetwork
 
+final class GlobalDownloadRateLimiter {
+    static let shared = GlobalDownloadRateLimiter()
+
+    private let lock = NSLock()
+    private var rate: Int64 = 0
+    private var tokens: Double = 0
+    private var capacity: Double = 0
+    private var lastUpdate = Date.timeIntervalSinceReferenceDate
+
+    func setRate(_ bytesPerSecond: Int64) {
+        lock.lock()
+        rate = max(0, bytesPerSecond)
+        capacity = Double(rate) * 1.5
+        tokens = 0
+        lastUpdate = Date.timeIntervalSinceReferenceDate
+        lock.unlock()
+    }
+
+    func suspendUntilAllowed(_ byteCount: Int) {
+        guard byteCount > 0 else { return }
+        while true {
+            var waitMilliseconds = 0
+            lock.lock()
+            if rate <= 0 {
+                lock.unlock()
+                return
+            }
+            let now = Date.timeIntervalSinceReferenceDate
+            let elapsed = max(0, now - lastUpdate)
+            tokens = min(capacity, tokens + elapsed * Double(rate))
+            lastUpdate = now
+            if tokens >= Double(byteCount) {
+                tokens -= Double(byteCount)
+                lock.unlock()
+                return
+            }
+            let need = Double(byteCount) - tokens
+            waitMilliseconds = max(1, min(50, Int(need * 1000 / Double(rate))))
+            lock.unlock()
+            Thread.sleep(forTimeInterval: Double(waitMilliseconds) / 1000)
+        }
+    }
+}
+
 enum NetworkProxy {
     static func configuration(ephemeral: Bool = true) -> URLSessionConfiguration {
         let configuration: URLSessionConfiguration = ephemeral ? .ephemeral : .default
@@ -217,6 +261,7 @@ struct NetworkDownloadSettings: Codable, Equatable {
 struct DownloadStorageSettings: Codable, Equatable {
     var bufferMegabytes = 0
     var autoClean = true
+    var strictVerify = false
 
     var isValid: Bool { [0, 64, 128, 256, 512].contains(bufferMegabytes) }
 }
