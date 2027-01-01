@@ -131,6 +131,7 @@ private struct TianyiTransfer: Codable {
 }
 
 final class TianyiDriveService: CloudDriveService {
+    private static let syncRoot = "@tianyi:sync"
     private let account: CloudAccount?
     private let localSession: Bool
     private let session: URLSession
@@ -335,13 +336,16 @@ final class TianyiDriveService: CloudDriveService {
     }
 
     func listDrive(directory: String) async throws -> [CloudFileEntry] {
-        guard directory == "0" || tianyiID(directory) else { throw CloudError.invalidResponse }
+        guard directory == Self.syncRoot || tianyiID(directory) else { throw CloudError.invalidResponse }
+        let folderID = directory == "0" ? "-11" : directory == Self.syncRoot ? "0" : directory
         return try await pages("open/file/listFiles",
-                               query: ["folderId": directory == "0" ? "-11" : directory, "mediaType": "0"])
+                               query: ["folderId": folderID, "mediaType": "0"],
+                               aliasSyncRoot: folderID == "-11")
     }
 
     private func pages(_ path: String, query: [String: String],
-                       shareCookie: (String, String)? = nil) async throws -> [CloudFileEntry] {
+                       shareCookie: (String, String)? = nil,
+                       aliasSyncRoot: Bool = false) async throws -> [CloudFileEntry] {
         var entries: [CloudFileEntry] = []
         var seen = Set<String>()
         for page in 1...200 {
@@ -370,7 +374,8 @@ final class TianyiDriveService: CloudDriveService {
                 }
                 let size = integer(file["size"])
                 guard size.map({ $0 >= 0 }) ?? true else { throw CloudError.invalidResponse }
-                var entry = CloudFileEntry(id: id, name: name, size: size, isDirectory: directory, token: nil)
+                let entryID = aliasSyncRoot && directory && id == "0" ? Self.syncRoot : id
+                var entry = CloudFileEntry(id: entryID, name: name, size: size, isDirectory: directory, token: nil)
                 if let hash = ContentHash.parse(string(file["md5"]), algorithm: .md5) {
                     entry.contentHashes = [hash]
                 }

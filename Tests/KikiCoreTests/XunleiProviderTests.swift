@@ -836,6 +836,12 @@ struct XunleiProviderTests {
         await #expect(throws: (any Error).self) { try await model.readXunleiCredential() }
         _ = try await model.webView.evaluateJavaScript("""
             localStorage.setItem('credentials_Xqp0kJBXWhwaTpB6@user',
+              JSON.stringify({sub:'user', client_id:'different-client', access_token:'token',
+                              refresh_token:'other-refresh'}));
+            """)
+        await #expect(throws: (any Error).self) { try await model.readXunleiCredential() }
+        _ = try await model.webView.evaluateJavaScript("""
+            localStorage.setItem('credentials_Xqp0kJBXWhwaTpB6@user',
               JSON.stringify({sub:'user', access_token:'token'}));
             """)
         let credential = try await model.readXunleiCredential()

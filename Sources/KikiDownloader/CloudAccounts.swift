@@ -93,6 +93,7 @@ struct CloudAccount: Codable, Identifiable {
 enum CloudLoginMethod {
     case qr, web(CloudProvider)
     case baiduPage(URL, UUID?)
+    case pan115Cookie
 }
 
 private struct CloudAccountState: Codable {

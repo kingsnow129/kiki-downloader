@@ -201,6 +201,12 @@ private final class Pan115LinkMockProtocol: URLProtocol {
 
 @Suite(.serialized)
 struct Pan115ProviderTests {
+    private final class MemoryStorage: CloudAccountStorage {
+        var data: Data?
+        func read() throws -> Data? { data }
+        func write(_ data: Data) throws { self.data = data }
+    }
+
     private func configuration(_ mode: String = "", folder: String = "") -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [Pan115MockProtocol.self]
@@ -247,6 +253,34 @@ struct Pan115ProviderTests {
         #expect(throws: (any Error).self) { try Pan115DriveService(account: other, configuration: configuration()) }
         await #expect(throws: (any Error).self) {
             try await Pan115Provider.verify(cookies: [cookie(), cookie("456_other")], configuration: configuration())
+        }
+    }
+
+    @Test @MainActor
+    func manualCookieLoginValidatesAndReusesAccount() async throws {
+        let storage = MemoryStorage()
+        let accounts = CloudAccounts(storage: storage)
+        try await Pan115CookieInput.add("Cookie: UID=123_session; CID=value; SEID=part=two\n",
+                                        to: accounts, configuration: configuration())
+        let original = try #require(accounts.accounts.first)
+        #expect(original.pan115UserID == "123")
+        #expect(original.cookies.first(where: { $0.name == "SEID" })?.value == "part=two")
+        try await Pan115CookieInput.add("UID=123_session; CID=updated",
+                                        to: accounts, configuration: configuration())
+        #expect(accounts.accounts.count == 1)
+        #expect(accounts.accounts.first?.id == original.id)
+        #expect(CloudAccounts(storage: storage).accounts.first?.id == original.id)
+        await #expect(throws: (any Error).self) {
+            try await Pan115CookieInput.add("UID=456_session", to: accounts, configuration: configuration())
+        }
+        #expect(accounts.accounts.count == 1)
+    }
+
+    @Test
+    func manualCookieRejectsAmbiguousOrMalformedInput() {
+        for value in ["", "UID=123; uid=456", "UID=abc\nCookie: UID=def",
+                      "UID=123; no-equals", "UID=123; broken=two words"] {
+            #expect(throws: (any Error).self) { try Pan115CookieInput.parse(value) }
         }
     }
 

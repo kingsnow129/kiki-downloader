@@ -269,7 +269,6 @@ func shareDownload412Message(responseURL: URL?, request: URLRequest?, provider: 
 
 final class DownloadManager: NSObject, ObservableObject {
     private static let sharedCleanupWaiting = "共享中转副本可能仍被其他任务使用，已保留；相关任务结束后可重试清理。"
-    private static let cloudConnectionBudget = 2_048
     @Published private(set) var items: [DownloadItem] = []
     @Published var directory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
     @Published var input = ""
@@ -305,8 +304,6 @@ final class DownloadManager: NSObject, ObservableObject {
     private struct DiskReservation {
         let media: DiskMediaDetector.Result
         let connectionLimit: Int?
-        let provider: CloudProvider?
-        let providerConnections: Int
     }
     private static let diskDetectionQueue = DispatchQueue(label: "kiki.disk-detection", qos: .utility)
     private var diskDetectionGeneration = 0
@@ -1056,12 +1053,6 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard items[index].status == .queued, let media = queuedDiskMedia[items[index].id] else {
                     return false
                 }
-                if items[index].isCloudTask {
-                    let provider = items[index].cloud
-                    let reserved = diskReservations.values.filter { $0.provider == provider }
-                        .reduce(0) { $0 + $1.providerConnections }
-                    guard reserved < Self.cloudConnectionBudget else { return false }
-                }
                 return !diskReservations.values.contains { reservation in
                     guard media.isHDD || reservation.media.isHDD else { return false }
                     // Unknown devices may overlap any active mechanical disk.
@@ -1080,14 +1071,8 @@ final class DownloadManager: NSObject, ObservableObject {
             let fileSize = items[index].cloudShare?.fileSize ?? items[index].cloudDrive?.fileSize
             let requested = provider != nil && fileSize.map({ $0 < 4_194_304 }) == true ? 1 : configured
             let diskLimit = media.isHDD ? networkSettings.hddConnectionLimit : requested
-            let reserved = provider.map { cloud in
-                diskReservations.values.filter { $0.provider == cloud }.reduce(0) { $0 + $1.providerConnections }
-            } ?? 0
-            let providerConnections = provider == nil ? 0
-                : min(requested, diskLimit, Self.cloudConnectionBudget - reserved)
-            let limit = provider == nil ? (media.isHDD ? diskLimit : nil) : providerConnections
-            diskReservations[id] = DiskReservation(media: media, connectionLimit: limit,
-                                                   provider: provider, providerConnections: providerConnections)
+            let limit = provider == nil ? (media.isHDD ? diskLimit : nil) : min(requested, diskLimit)
+            diskReservations[id] = DiskReservation(media: media, connectionLimit: limit)
             queuedDiskMedia[id] = nil
             items[index].linkPoolEnabled = networkSettings.linkPoolEnabled && networkSettings.linkPoolConfirmed
             items[index].status = .downloading

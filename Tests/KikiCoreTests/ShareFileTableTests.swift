@@ -46,6 +46,21 @@ private func shareTableIn(_ view: NSView) -> ShareFileTableView? {
 @MainActor
 struct ShareFileTableTests {
     @Test
+    func driveLocationsAreScopedAndRemovedWithAccounts() {
+        var locations = CloudDriveLocations()
+        let first = [CloudShareDirectory.root, CloudShareDirectory(id: "one", name: "One")]
+        let second = [CloudShareDirectory.root, CloudShareDirectory(id: "two", name: "Two")]
+        locations.remember(first, for: "account-a")
+        locations.remember(second, for: "account-b")
+        #expect(locations.path(for: "account-a") == first)
+        #expect(locations.path(for: "account-b") == second)
+        #expect(locations.path(for: "unknown") == [.root])
+        locations.retain(accountIDs: ["account-b"])
+        #expect(locations.path(for: "account-a") == [.root])
+        #expect(locations.path(for: "account-b") == second)
+    }
+
+    @Test
     func selectAllCheckboxShowsMixedStateAndTogglesVisibleItems() async throws {
         _ = NSApplication.shared
         let selection = ShareTableSelection()

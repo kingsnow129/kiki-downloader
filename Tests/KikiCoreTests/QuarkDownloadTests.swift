@@ -70,6 +70,9 @@ private final class SchedulingProtocol: URLProtocol {
     private static var requests: [String: [String]] = [:]
     private static var active: [String: Set<UUID>] = [:]
     private static var accelerated: Set<String> = []
+    private static var warmed: Set<String> = []
+    private static var halfStalled: Set<String> = []
+    private var ordinal = 0
     private let lock = NSLock()
     private let identifier = UUID()
     private var stopped = false
@@ -90,12 +93,27 @@ private final class SchedulingProtocol: URLProtocol {
         requests[key] = nil
         active[key] = nil
         accelerated.remove(key)
+        warmed.remove(key)
+        halfStalled.remove(key)
+    }
+
+    static func stallHalf(_ key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        warmed.remove(key)
+        halfStalled.insert(key)
     }
 
     static func accelerate(_ key: String) {
         stateLock.lock()
         defer { stateLock.unlock() }
         accelerated.insert(key)
+    }
+
+    static func setWarm(_ key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        warmed.insert(key)
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
@@ -130,6 +148,7 @@ private final class SchedulingProtocol: URLProtocol {
         end = last
         slow = key.contains("-slow-") && first < total / 4
         Self.stateLock.lock()
+        ordinal = Self.requests[key, default: []].count
         Self.requests[key, default: []].append(range)
         Self.active[key, default: []].insert(identifier)
         Self.stateLock.unlock()
@@ -139,13 +158,16 @@ private final class SchedulingProtocol: URLProtocol {
     private func send() {
         Self.stateLock.lock()
         let fast = Self.accelerated.contains(key)
+        let warm = Self.warmed.contains(key)
+        let stalled = Self.halfStalled.contains(key) ? (ordinal % 2 == 0 ? 2_048 : 8) : nil
         Self.stateLock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + (fast ? 0.005 : 0.5)) { [self] in
             lock.lock()
             let running = !stopped
             lock.unlock()
             guard running else { return }
-            let count = min(fast ? 512 * 1024 : slow ? 1_024 : key.contains("-slow-") ? 100_000 : 1_024,
+            let count = min(fast ? 512 * 1024 : stalled ?? (warm ? 8_192 : slow ? 1_024
+                            : key.contains("-slow-") ? 100_000 : 1_024),
                             end - offset + 1)
             client?.urlProtocol(self, didLoad: Data(repeating: 0x5a, count: count))
             offset += count
@@ -690,8 +712,8 @@ struct QuarkDownloadTests {
         #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 0x5a, count: 16 * 1024 * 1024))
     }
 
-    @Test @MainActor
-    func slowCloudTransferReducesAndRestoresActualConcurrency() async throws {
+    @Test(arguments: [4, 128]) @MainActor
+    func slowCloudTransferReducesAndRestoresActualConcurrency(connections: Int) async throws {
         let service = FakeShareService()
         let path = "/scheduler-adaptive-\(UUID().uuidString)"
         await service.usePoolPath(path)
@@ -701,7 +723,8 @@ struct QuarkDownloadTests {
             try? FileManager.default.removeItem(at: fixture.root)
         }
         fixture.manager.setDiskMedia(.ssd)
-        fixture.manager.setPerformance(DownloadPerformance(connections: 128))
+        fixture.manager.setPerformance(DownloadPerformance(connections: connections))
+        SchedulingProtocol.setWarm(path)
         fixture.manager.shareSessionConfiguration = {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [SchedulingProtocol.self]
@@ -710,25 +733,35 @@ struct QuarkDownloadTests {
         let file = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
         #expect(fixture.manager.addDriveFiles([file], accountID: "original"))
         let id = try #require(fixture.manager.items.first?.id)
+        for _ in 0..<500 {
+            if SchedulingProtocol.snapshot(path).1 >= connections { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(SchedulingProtocol.snapshot(path).1 >= connections)
+        try await Task.sleep(nanoseconds: 8_000_000_000)
+        SchedulingProtocol.stallHalf(path)
         for _ in 0..<2_500 {
-            if fixture.manager.items.first(where: { $0.id == id })?.notice?.contains("并发调整为 64") == true,
-               SchedulingProtocol.snapshot(path).1 <= 64 { break }
+            if fixture.manager.items.first(where: { $0.id == id })?.notice?
+                .contains("并发调整为 \(connections / 2)") == true,
+               SchedulingProtocol.snapshot(path).1 <= connections / 2 { break }
             if fixture.manager.items.first(where: { $0.id == id })?.status == .failed { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         let reduced = try #require(fixture.manager.items.first(where: { $0.id == id }))
-        #expect(reduced.notice?.contains("并发调整为 64") == true, "\(reduced.error ?? "")")
-        #expect(SchedulingProtocol.snapshot(path).1 <= 64)
+        #expect(reduced.notice?.contains("并发调整为 \(connections / 2)") == true, "\(reduced.error ?? "")")
+        #expect(SchedulingProtocol.snapshot(path).1 <= connections / 2)
         var settings = fixture.manager.networkSettings
         settings.maxTotalSpeedBytesPerSecond = 100 * 1024 * 1024
         fixture.manager.setNetworkSettings(settings)
         for _ in 0..<500 {
-            if fixture.manager.items.first(where: { $0.id == id })?.notice?.contains("恢复并发上限 128") == true,
-               SchedulingProtocol.snapshot(path).1 > 64 { break }
+            if fixture.manager.items.first(where: { $0.id == id })?.notice?
+                .contains("恢复并发上限 \(connections)") == true,
+               SchedulingProtocol.snapshot(path).1 > connections / 2 { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(fixture.manager.items.first(where: { $0.id == id })?.notice?.contains("恢复并发上限 128") == true)
-        #expect(SchedulingProtocol.snapshot(path).1 > 64)
+        #expect(fixture.manager.items.first(where: { $0.id == id })?.notice?
+            .contains("恢复并发上限 \(connections)") == true)
+        #expect(SchedulingProtocol.snapshot(path).1 > connections / 2)
         fixture.manager.pause(id)
         let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
         #expect(paused.status == .paused, "\(paused.error ?? "")")
@@ -736,7 +769,7 @@ struct QuarkDownloadTests {
     }
 
     @Test @MainActor
-    func cloudConnectionBudgetQueuesAndReleasesReservations() async throws {
+    func cloudTasksWithMaximumConnectionsDoNotBlockEachOther() async throws {
         let service = FakeShareService()
         await service.configure(delaySource: true)
         let fixture = try ShareFixture(service: service, size: 536_870_912)
@@ -746,26 +779,19 @@ struct QuarkDownloadTests {
         let first = try fixture.add()
         let second = try fixture.add()
         for _ in 0..<200 {
-            if fixture.manager.items.contains(where: { $0.id == first && $0.status == .downloading })
-                && fixture.manager.items.contains(where: { $0.id == second && $0.status == .queued }) { break }
+            if fixture.manager.items.filter({ $0.status == .downloading }).count == 2 { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        let running = try #require(fixture.manager.items.first(where: { $0.status == .downloading }))
-        let waiting = try #require(fixture.manager.items.first(where: { $0.status == .queued }))
-        #expect(Set([running.id, waiting.id]) == Set([first, second]))
-        fixture.manager.pause(running.id)
-        for _ in 0..<200 {
-            if fixture.manager.items.first(where: { $0.id == waiting.id })?.status == .downloading { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(fixture.manager.items.first(where: { $0.id == running.id })?.status == .paused)
-        #expect(fixture.manager.items.first(where: { $0.id == waiting.id })?.status == .downloading)
-        fixture.manager.cancel(waiting.id)
-        _ = try await fixture.wait(waiting.id) { $0.status == .cancelled || $0.status == .failed }
+        #expect(Set(fixture.manager.items.filter { $0.status == .downloading }.map(\.id)) == Set([first, second]))
+        fixture.manager.pause(first)
+        _ = try await fixture.wait(first) { $0.status == .paused || $0.status == .failed }
+        #expect(fixture.manager.items.first(where: { $0.id == second })?.status == .downloading)
+        fixture.manager.cancel(second)
+        _ = try await fixture.wait(second) { $0.status == .cancelled || $0.status == .failed }
     }
 
     @Test @MainActor
-    func smallCloudFilesDoNotReserveUnusedParallelBudget() async throws {
+    func smallCloudFilesRunConcurrently() async throws {
         let service = FakeShareService()
         await service.configure(delaySource: true)
         let fixture = try ShareFixture(service: service, size: 7)
@@ -786,13 +812,16 @@ struct QuarkDownloadTests {
     }
 
     @Test @MainActor
-    func cloudBudgetsAreSharedPerProviderAndIndependentAcrossProviders() async throws {
+    func cloudTasksAreIndependentAcrossAndWithinProviders() async throws {
         let service = FakeShareService()
         await service.configure(delaySource: true)
         let fixture = try ShareFixture(service: service, size: 536_870_912)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         fixture.manager.setDiskMedia(.ssd)
         fixture.manager.setPerformance(DownloadPerformance(tier: .overload, connections: 1_024))
+        var settings = fixture.manager.networkSettings
+        settings.simultaneousTasks = 4
+        fixture.manager.setNetworkSettings(settings)
         fixture.manager.cloudAccountLookup = { id in
             CloudAccount(id: id, name: "Test", cookies: [], provider: id == "uc" ? .uc : .quark)
         }
@@ -801,12 +830,10 @@ struct QuarkDownloadTests {
         let second = try fixture.add()
         let third = try fixture.add()
         for _ in 0..<200 {
-            if fixture.manager.items.filter({ $0.status == .downloading }).count == 2,
-               fixture.manager.items.filter({ $0.status == .queued }).count == 1 { break }
+            if fixture.manager.items.filter({ $0.status == .downloading }).count == 3 { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(fixture.manager.items.filter({ $0.status == .downloading }).count == 2)
-        let waiting = try #require(fixture.manager.items.first(where: { $0.status == .queued }))
+        #expect(fixture.manager.items.filter({ $0.status == .downloading }).count == 3)
         let uc = try CloudShareReference(input: "https://drive.uc.cn/s/abc123", passcode: "")
         #expect(fixture.manager.addShare(uc, entry: fixture.entry, directoryID: "0", accountID: "uc"))
         let ucID = try #require(fixture.manager.items.first?.id)
@@ -815,7 +842,7 @@ struct QuarkDownloadTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(fixture.manager.items.first(where: { $0.id == ucID })?.status == .downloading)
-        #expect(fixture.manager.items.first(where: { $0.id == waiting.id })?.status == .queued)
+        #expect(fixture.manager.items.filter({ $0.status == .downloading }).count == 4)
         for id in [first, second, third, ucID] { fixture.manager.cancel(id) }
         for id in [first, second, third, ucID] {
             _ = try await fixture.wait(id) { $0.status == .cancelled || $0.status == .failed }

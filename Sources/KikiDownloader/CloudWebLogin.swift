@@ -378,6 +378,8 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
             const declared = typeof node.sub === 'string' ? node.sub.trim() : '';
             if (identity && declared && identity !== declared) { mismatch = true; return; }
             const bound = declared || identity;
+            const owner = node.client_id || node.clientId || '';
+            if (owner && owner !== client) { mismatch = true; return; }
             const token = [node.access_token, node.accessToken, node.token]
               .find(value => typeof value === 'string' && value.trim() &&
                      !['{', '[', '"'].includes(value.trim()[0]));

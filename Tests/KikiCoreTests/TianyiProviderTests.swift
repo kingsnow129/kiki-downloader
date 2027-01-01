@@ -95,7 +95,10 @@ private final class TianyiMockProtocol: URLProtocol {
                     throw CloudError.invalidResponse
                 }
                 if value("folderId") == "-11" {
-                    if mode == "pagination" {
+                    if mode == "sync-root" {
+                        result = ["fileListAO": ["count": 1, "folderList": [["id": "0", "name": "我的同步"]],
+                                                 "fileList": []]]
+                    } else if mode == "pagination" {
                         let page = value("pageNum") == "1"
                             ? (0..<60).map { ["id": "file\($0)", "name": "file\($0)"] }
                             : [["id": "last", "name": "last"]]
@@ -105,6 +108,9 @@ private final class TianyiMockProtocol: URLProtocol {
                             : [["id": "temp", "name": mode == "wrong-folder" ? "other" : folder]]
                         result = ["fileListAO": ["count": folders.count, "folderList": folders, "fileList": []]]
                     }
+                } else if mode == "sync-root", value("folderId") == "0" {
+                    result = ["fileListAO": ["count": 1, "folderList": [],
+                                             "fileList": [["id": "copy", "name": "sync.txt", "size": 7]]]]
                 } else if value("folderId") == "temp" {
                     var files: [[String: Any]] = []
                     if mode == "preexisting" || mode.hasPrefix("copy") || mode == "cleanup" {
@@ -231,6 +237,23 @@ struct TianyiProviderTests {
         replacement.tianyiSessionID = UUID()
         try accounts.add(replacement)
         await #expect(throws: (any Error).self) { try await next.listDrive(directory: "0") }
+    }
+
+    @Test
+    func syncFolderDoesNotResolveToRoot() async throws {
+        let service = try TianyiDriveService(account: account(), configuration: configuration("sync-root"),
+                                              localSession: true)
+        let root = try await service.listDrive(directory: "0")
+        let sync = try #require(root.first)
+        #expect(sync.id != "0" && sync.isDirectory)
+        let children = try await service.listDrive(directory: sync.id)
+        #expect(children.map(\.name) == ["sync.txt"])
+        let files = try await collectShareFiles(root, directoryID: "0") {
+            try await service.listDrive(directory: $0)
+        }
+        #expect(files.count == 1 && files[0].entry.id == "copy")
+        #expect(files[0].directoryID == sync.id)
+        #expect(try await service.storedLink(fileID: files[0].entry.id).host == "download.example.test")
     }
 
     @Test

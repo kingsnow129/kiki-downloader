@@ -3,33 +3,64 @@ import Testing
 @testable import KikiDownloader
 
 struct ParallelDownloadTests {
-    @Test
-    func adaptiveCloudConcurrencyReducesAndRestoresWithoutFightingUserLimits() {
-        var adaptive = AdaptiveCloudConcurrency(provider: .quark, maximum: 256)
-        #expect(adaptive.sample(time: 0, bytes: 0, active: 256, limited: false) == nil)
-        for round in 1...4 {
-            #expect(adaptive.sample(time: Double(round * 2), bytes: Int64(round * 1_000_000),
-                                    active: 256, limited: false) == nil)
-        }
-        #expect(adaptive.sample(time: 10, bytes: 5_000_000, active: 256, limited: false) == 64)
-        #expect(adaptive.sample(time: 12, bytes: 6_000_000, active: 64, limited: true) == 256)
+    private struct Streams {
+        var adaptive = AdaptiveCloudConcurrency(maximum: 8)
+        var time = 0.0
+        var written = [Int64](repeating: 0, count: 8)
 
-        var ineffective = AdaptiveCloudConcurrency(provider: .aliyun, maximum: 128)
-        _ = ineffective.sample(time: 0, bytes: 0, active: 128, limited: false)
-        for round in 1...5 {
-            _ = ineffective.sample(time: Double(round * 2), bytes: Int64(round * 1_000_000),
-                                   active: 128, limited: false)
+        mutating func round(_ speeds: [Int64], limited: Bool = false) -> Int? {
+            time += 1
+            for (id, speed) in speeds.enumerated() { written[id] += speed }
+            let bytes = Dictionary(uniqueKeysWithValues: speeds.indices.map { ($0, written[$0]) })
+            return adaptive.sample(time: time, bytes: bytes, limited: limited)
         }
-        #expect(ineffective.sample(time: 40, bytes: 5_300_000, active: 64, limited: false) == 128)
-        for round in 1...6 {
-            #expect(ineffective.sample(time: Double(40 + round * 2), bytes: Int64(5_300_000 + round * 1_000_000),
-                                       active: 128, limited: false) == nil)
-        }
-        var unchanged = AdaptiveCloudConcurrency(provider: .quark, maximum: 4)
-        for round in 0...6 {
-            #expect(unchanged.sample(time: Double(round * 2), bytes: Int64(round * 1_000),
-                                     active: 4, limited: false) == nil)
-        }
+    }
+
+    private let healthy = [Int64](repeating: 1_000, count: 8)
+    private let halfStalled: [Int64] = [1_000, 1_000, 1_000, 1_000, 0, 0, 0, 0]
+
+    private func throttled() -> Streams {
+        var streams = Streams()
+        for _ in 0..<5 { #expect(streams.round(healthy) == nil) }
+        #expect(streams.round(halfStalled) == nil)
+        #expect(streams.round(halfStalled) == 4)
+        return streams
+    }
+
+    @Test
+    func adaptiveCloudConcurrencyIgnoresUniformSlowdownAndFileTail() {
+        var streams = Streams()
+        for _ in 0..<5 { #expect(streams.round(healthy) == nil) }
+        for _ in 0..<5 { #expect(streams.round(healthy.map { $0 / 10 }) == nil) }
+        for _ in 0..<5 { #expect(streams.round([1_000, 0]) == nil) }
+    }
+
+    @Test
+    func adaptiveCloudConcurrencyRestoresImprovedTrialAndCoolsDown() {
+        var streams = throttled()
+        #expect(streams.round([1_500, 1_500, 1_500, 1_500]) == nil)
+        #expect(streams.round([1_500, 1_500, 1_500, 1_500]) == nil)
+        #expect(streams.round([1_500, 1_500, 1_500, 1_500]) == 8)
+        for _ in 0..<5 { #expect(streams.round(halfStalled) == nil) }
+        #expect((0..<4).compactMap { _ in streams.round(halfStalled) }.first == 4)
+    }
+
+    @Test
+    func adaptiveCloudConcurrencyHalvesAgainWhenUnchangedAndUndoesWorseTrial() {
+        var unchanged = throttled()
+        for _ in 0..<3 { #expect(unchanged.round([2_000, 2_000, 0, 0]) == nil) }
+        #expect(unchanged.round([2_000, 2_000, 0, 0]) == 2)
+        #expect(unchanged.round(healthy, limited: true) == 8)
+
+        var worse = throttled()
+        for _ in 0..<2 { #expect(worse.round([500, 500, 0, 0]) == nil) }
+        #expect(worse.round([500, 500, 0, 0]) == 8)
+        #expect(worse.round(halfStalled) == nil)
+    }
+
+    @Test
+    func cloudSessionsSpreadStreamsAcrossConnections() {
+        #expect([1, 4, 128, 512, 2_048].map { cloudSessionCount(connectionLimit: $0) } == [1, 2, 2, 8, 32])
     }
 
     @Test

@@ -834,6 +834,7 @@ private final class CloudDriveViewState: ObservableObject {
     @Published var fetchingLinks = false
     var request: Task<Void, Never>?
     var requestID = UUID()
+    var locations = CloudDriveLocations()
 
     var filteredEntries: [CloudFileEntry] { filterShareEntries(entries, query: filter) }
 }
@@ -1008,13 +1009,14 @@ struct ContentView: View {
             drive.filter = ""
             drive.searchExpanded = false
             drive.error = nil
+            drive.locations.retain(accountIDs: Set(cloudAccounts.accounts.map(\.id)))
             if sidebar.downloadTab == .drive {
-                loadDriveDirectory([CloudShareDirectory(id: "0", name: "根目录")])
+                loadDriveDirectory(drive.locations.path(for: cloudAccounts.selectedID))
             }
         }
         .onChange(of: sidebar.downloadTab) { tab in
             if tab == .drive, drive.accountID == nil {
-                loadDriveDirectory([CloudShareDirectory(id: "0", name: "根目录")])
+                loadDriveDirectory(drive.locations.path(for: cloudAccounts.selectedID))
             }
         }
         .sheet(isPresented: $cloudAccounts.showingLogin, onDismiss: {
@@ -1027,6 +1029,8 @@ struct ContentView: View {
                 CloudWebLoginView(accounts: cloudAccounts, provider: provider)
             case .baiduPage(let url, let session):
                 CloudWebLoginView(accounts: cloudAccounts, provider: .baidu, page: url, webSessionID: session)
+            case .pan115Cookie:
+                Pan115CookieLoginView(accounts: cloudAccounts)
             }
         }
         .sheet(item: $share.libraryPanel) { panel in
@@ -1422,7 +1426,6 @@ struct ContentView: View {
                             Button {
                                 if let account = selectedAccount {
                                     selectAccount(account.id)
-                                    loadDriveDirectory([CloudShareDirectory(id: "0", name: "根目录")])
                                 } else {
                                     sidebar.selection = .accounts
                                 }
@@ -1625,6 +1628,7 @@ struct ContentView: View {
                     guard !Task.isCancelled, drive.requestID == requestID, cloudAccounts.revision == revision else { return }
                     drive.accountID = account.id
                     drive.path = path
+                    drive.locations.remember(path, for: account.id)
                     drive.entries = entries
                     drive.selection = []
                     if resetFilter { drive.filter = "" }
@@ -2190,7 +2194,7 @@ struct ContentView: View {
                                 HStack {
                                     Text("")
                                         .frame(width: 112)
-                                    Text("设置对新启动或继续的任务生效。高并发可能触发限流或降低磁盘性能。")
+                                    Text("每个下载任务独立使用所选连接数；多任务的总并发可能更高，可能触发限流或降低磁盘性能。设置对新启动或继续的任务生效。")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -2588,7 +2592,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity)
                 .disabled(providerAccounts.isEmpty)
                 .buttonStyle(DownloadSecondaryButtonStyle(height: 24))
-                if provider == .quark {
+                if [.quark, .xunlei, .pan115].contains(provider) {
                     Button("登录账号") {
                         sidebar.loginOptions = ProviderAccountSelection(provider: provider)
                     }
@@ -2596,13 +2600,8 @@ struct ContentView: View {
                     .buttonStyle(DownloadSecondaryButtonStyle(height: 24))
                 } else {
                     Button("登录账号") {
-                        if provider == .xunlei {
-                            cloudAccounts.loginMethod = .web(provider)
-                            cloudAccounts.showingLogin = true
-                        } else {
-                            cloudAccounts.loginMethod = .web(provider)
-                            cloudAccounts.showingLogin = true
-                        }
+                        cloudAccounts.loginMethod = .web(provider)
+                        cloudAccounts.showingLogin = true
                     }
                     .frame(maxWidth: .infinity)
                     .buttonStyle(DownloadSecondaryButtonStyle(height: 24))
@@ -2624,12 +2623,12 @@ struct ContentView: View {
         case .quark: return "扫码或内嵌登录"
         case .uc: return "内嵌登录或网页登录"
         case .aliyun: return "内嵌登录"
-        case .xunlei: return "短信或内嵌登录"
+        case .xunlei: return "网页登录（可用短信验证）"
         case .baidu: return "网页登录"
         case .mobile: return "内嵌登录"
         case .pikpak: return "网页登录"
         case .tianyi: return "内嵌登录"
-        case .pan115: return "网页登录，Cookie 自动保存"
+        case .pan115: return "网页登录或手动输入 Cookie"
         }
     }
 
@@ -2651,7 +2650,16 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity)
                 .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
             }
-            Button(provider == .quark ? "网页登录" : "内嵌登录") {
+            if provider == .pan115 {
+                Button("手动输入 Cookie") {
+                    cloudAccounts.loginMethod = .pan115Cookie
+                    sidebar.loginOptions = nil
+                    cloudAccounts.showingLogin = true
+                }
+                .frame(maxWidth: .infinity)
+                .buttonStyle(DownloadSecondaryButtonStyle(height: 32))
+            }
+            Button(provider == .xunlei ? "网页登录（可使用短信）" : "网页登录") {
                 cloudAccounts.loginMethod = .web(provider)
                 sidebar.loginOptions = nil
                 cloudAccounts.showingLogin = true

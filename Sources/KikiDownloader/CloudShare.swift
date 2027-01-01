@@ -1,5 +1,21 @@
 import Foundation
 
+struct CloudDriveLocations {
+    private var paths: [String: [CloudShareDirectory]] = [:]
+
+    func path(for accountID: String?) -> [CloudShareDirectory] {
+        accountID.flatMap { paths[$0] } ?? [.root]
+    }
+
+    mutating func remember(_ path: [CloudShareDirectory], for accountID: String) {
+        paths[accountID] = path
+    }
+
+    mutating func retain(accountIDs: Set<String>) {
+        paths = paths.filter { accountIDs.contains($0.key) }
+    }
+}
+
 struct CloudShareReference: Codable {
     let id: String
     let passcode: String
