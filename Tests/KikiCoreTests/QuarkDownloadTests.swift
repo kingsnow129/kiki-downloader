@@ -65,6 +65,111 @@ private final class ShareAssetProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private final class SchedulingProtocol: URLProtocol {
+    private static let stateLock = NSLock()
+    private static var requests: [String: [String]] = [:]
+    private static var active: [String: Set<UUID>] = [:]
+    private static var accelerated: Set<String> = []
+    private let lock = NSLock()
+    private let identifier = UUID()
+    private var stopped = false
+    private var offset = 0
+    private var end = 0
+    private var key = ""
+    private var slow = false
+
+    static func snapshot(_ key: String) -> ([String], Int) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (requests[key] ?? [], active[key]?.count ?? 0)
+    }
+
+    static func clear(_ key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        requests[key] = nil
+        active[key] = nil
+        accelerated.remove(key)
+    }
+
+    static func accelerate(_ key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        accelerated.insert(key)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.path.hasPrefix("/scheduler-") == true
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let range = request.value(forHTTPHeaderField: "Range") else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let total = (url.path.contains("-slow-") ? 16 : 200) * 1024 * 1024
+        let parts = range.dropFirst(6).split(separator: "-")
+        guard parts.count == 2, let first = Int(parts[0]), let last = Int(parts[1]),
+              first >= 0, last >= first, last < total else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: [
+            "Content-Length": "\(last - first + 1)",
+            "Content-Range": "bytes \(first)-\(last)/\(total)", "ETag": "\"v1\""
+        ])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if range == "bytes=0-0" {
+            client?.urlProtocol(self, didLoad: Data([0]))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        key = url.path
+        offset = first
+        end = last
+        slow = key.contains("-slow-") && first < total / 4
+        Self.stateLock.lock()
+        Self.requests[key, default: []].append(range)
+        Self.active[key, default: []].insert(identifier)
+        Self.stateLock.unlock()
+        send()
+    }
+
+    private func send() {
+        Self.stateLock.lock()
+        let fast = Self.accelerated.contains(key)
+        Self.stateLock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + (fast ? 0.005 : 0.5)) { [self] in
+            lock.lock()
+            let running = !stopped
+            lock.unlock()
+            guard running else { return }
+            let count = min(fast ? 512 * 1024 : slow ? 1_024 : key.contains("-slow-") ? 100_000 : 1_024,
+                            end - offset + 1)
+            client?.urlProtocol(self, didLoad: Data(repeating: 0x5a, count: count))
+            offset += count
+            if offset > end {
+                Self.stateLock.lock()
+                Self.active[key]?.remove(identifier)
+                Self.stateLock.unlock()
+                client?.urlProtocolDidFinishLoading(self)
+            } else {
+                send()
+            }
+        }
+    }
+
+    override func stopLoading() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        Self.stateLock.lock()
+        Self.active[key]?.remove(identifier)
+        Self.stateLock.unlock()
+    }
+}
+
 private final class LinkPoolProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var requests: [(URL, String, String?)] = []
@@ -522,6 +627,246 @@ private struct ShareFixture {
 
 @Suite
 struct QuarkDownloadTests {
+    @Test @MainActor
+    func listingHashFollowsTheDownloadedCloudFile() async throws {
+        let fixture = try ShareFixture(provider: .aliyun)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDownloadStorageSettings(DownloadStorageSettings(autoClean: false, strictVerify: true))
+        var entry = fixture.entry
+        entry.contentHashes = [try #require(ContentHash.parse(
+            "9a0364b9e99bb480dd25e1f0284c8555", algorithm: .md5))]
+        #expect(fixture.manager.addShare(fixture.reference, entry: entry, directoryID: "0", accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(completed.notice?.contains("严格校验通过") == true)
+        #expect(completed.contentHashes == entry.contentHashes)
+        #expect(try Data(contentsOf: #require(completed.destination)) == Data("content".utf8))
+    }
+
+    @Test @MainActor
+    func slowCloudConnectionReconnectsWithoutDiscardingWrittenData() async throws {
+        let service = FakeShareService()
+        let path = "/scheduler-slow-\(UUID().uuidString)"
+        await service.usePoolPath(path)
+        let fixture = try ShareFixture(service: service, size: 16 * 1024 * 1024)
+        defer {
+            SchedulingProtocol.clear(path)
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [SchedulingProtocol.self]
+            return configuration
+        }
+        let file = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([file], accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        for _ in 0..<2_500 {
+            let ranges = SchedulingProtocol.snapshot(path).0
+            if ranges.contains(where: {
+                guard let start = Int($0.dropFirst(6).split(separator: "-").first ?? "") else { return false }
+                return start > 0 && start < 4 * 1024 * 1024
+            }) { break }
+            if fixture.manager.items.first(where: { $0.id == id })?.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let ranges = SchedulingProtocol.snapshot(path).0
+        #expect(ranges.contains {
+            guard let start = Int($0.dropFirst(6).split(separator: "-").first ?? "") else { return false }
+            return start > 0 && start < 4 * 1024 * 1024
+        })
+        fixture.manager.pause(id)
+        let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
+        #expect(paused.status == .paused, "\(paused.error ?? "")")
+        #expect(paused.received > 0)
+        let saved = try SharedParallelStorage.readRanges(item: paused, segments: #require(paused.segments))
+        #expect(saved.contains { $0.start == 0 && $0.end > 0 })
+        SchedulingProtocol.accelerate(path)
+        fixture.manager.resume(id)
+        let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 0x5a, count: 16 * 1024 * 1024))
+    }
+
+    @Test @MainActor
+    func slowCloudTransferReducesAndRestoresActualConcurrency() async throws {
+        let service = FakeShareService()
+        let path = "/scheduler-adaptive-\(UUID().uuidString)"
+        await service.usePoolPath(path)
+        let fixture = try ShareFixture(service: service, size: 200 * 1024 * 1024)
+        defer {
+            SchedulingProtocol.clear(path)
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.setPerformance(DownloadPerformance(connections: 128))
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [SchedulingProtocol.self]
+            return configuration
+        }
+        let file = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([file], accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        for _ in 0..<2_500 {
+            if fixture.manager.items.first(where: { $0.id == id })?.notice?.contains("并发调整为 64") == true,
+               SchedulingProtocol.snapshot(path).1 <= 64 { break }
+            if fixture.manager.items.first(where: { $0.id == id })?.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let reduced = try #require(fixture.manager.items.first(where: { $0.id == id }))
+        #expect(reduced.notice?.contains("并发调整为 64") == true, "\(reduced.error ?? "")")
+        #expect(SchedulingProtocol.snapshot(path).1 <= 64)
+        var settings = fixture.manager.networkSettings
+        settings.maxTotalSpeedBytesPerSecond = 100 * 1024 * 1024
+        fixture.manager.setNetworkSettings(settings)
+        for _ in 0..<500 {
+            if fixture.manager.items.first(where: { $0.id == id })?.notice?.contains("恢复并发上限 128") == true,
+               SchedulingProtocol.snapshot(path).1 > 64 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fixture.manager.items.first(where: { $0.id == id })?.notice?.contains("恢复并发上限 128") == true)
+        #expect(SchedulingProtocol.snapshot(path).1 > 64)
+        fixture.manager.pause(id)
+        let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
+        #expect(paused.status == .paused, "\(paused.error ?? "")")
+        #expect(paused.received > 0)
+    }
+
+    @Test @MainActor
+    func cloudConnectionBudgetQueuesAndReleasesReservations() async throws {
+        let service = FakeShareService()
+        await service.configure(delaySource: true)
+        let fixture = try ShareFixture(service: service, size: 536_870_912)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.setPerformance(DownloadPerformance(tier: .overload, connections: 2_048))
+        let first = try fixture.add()
+        let second = try fixture.add()
+        for _ in 0..<200 {
+            if fixture.manager.items.contains(where: { $0.id == first && $0.status == .downloading })
+                && fixture.manager.items.contains(where: { $0.id == second && $0.status == .queued }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let running = try #require(fixture.manager.items.first(where: { $0.status == .downloading }))
+        let waiting = try #require(fixture.manager.items.first(where: { $0.status == .queued }))
+        #expect(Set([running.id, waiting.id]) == Set([first, second]))
+        fixture.manager.pause(running.id)
+        for _ in 0..<200 {
+            if fixture.manager.items.first(where: { $0.id == waiting.id })?.status == .downloading { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fixture.manager.items.first(where: { $0.id == running.id })?.status == .paused)
+        #expect(fixture.manager.items.first(where: { $0.id == waiting.id })?.status == .downloading)
+        fixture.manager.cancel(waiting.id)
+        _ = try await fixture.wait(waiting.id) { $0.status == .cancelled || $0.status == .failed }
+    }
+
+    @Test @MainActor
+    func smallCloudFilesDoNotReserveUnusedParallelBudget() async throws {
+        let service = FakeShareService()
+        await service.configure(delaySource: true)
+        let fixture = try ShareFixture(service: service, size: 7)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.setPerformance(DownloadPerformance(tier: .overload, connections: 2_048))
+        let first = try fixture.add()
+        let second = try fixture.add()
+        for _ in 0..<200 {
+            if fixture.manager.items.filter({ $0.status == .downloading }).count == 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fixture.manager.items.filter({ $0.status == .downloading }).count == 2)
+        fixture.manager.cancel(first)
+        fixture.manager.cancel(second)
+        _ = try await fixture.wait(first) { $0.status == .cancelled || $0.status == .failed }
+        _ = try await fixture.wait(second) { $0.status == .cancelled || $0.status == .failed }
+    }
+
+    @Test @MainActor
+    func cloudBudgetsAreSharedPerProviderAndIndependentAcrossProviders() async throws {
+        let service = FakeShareService()
+        await service.configure(delaySource: true)
+        let fixture = try ShareFixture(service: service, size: 536_870_912)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.setPerformance(DownloadPerformance(tier: .overload, connections: 1_024))
+        fixture.manager.cloudAccountLookup = { id in
+            CloudAccount(id: id, name: "Test", cookies: [], provider: id == "uc" ? .uc : .quark)
+        }
+        fixture.manager.cloudServiceFactory = { _ in service }
+        let first = try fixture.add()
+        let second = try fixture.add()
+        let third = try fixture.add()
+        for _ in 0..<200 {
+            if fixture.manager.items.filter({ $0.status == .downloading }).count == 2,
+               fixture.manager.items.filter({ $0.status == .queued }).count == 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fixture.manager.items.filter({ $0.status == .downloading }).count == 2)
+        let waiting = try #require(fixture.manager.items.first(where: { $0.status == .queued }))
+        let uc = try CloudShareReference(input: "https://drive.uc.cn/s/abc123", passcode: "")
+        #expect(fixture.manager.addShare(uc, entry: fixture.entry, directoryID: "0", accountID: "uc"))
+        let ucID = try #require(fixture.manager.items.first?.id)
+        for _ in 0..<200 {
+            if fixture.manager.items.first(where: { $0.id == ucID })?.status == .downloading { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(fixture.manager.items.first(where: { $0.id == ucID })?.status == .downloading)
+        #expect(fixture.manager.items.first(where: { $0.id == waiting.id })?.status == .queued)
+        for id in [first, second, third, ucID] { fixture.manager.cancel(id) }
+        for id in [first, second, third, ucID] {
+            _ = try await fixture.wait(id) { $0.status == .cancelled || $0.status == .failed }
+        }
+    }
+
+    @Test @MainActor
+    func resolvesDriveAndShareDirectLinksWithFullCookies() async throws {
+        let service = FakeShareService()
+        await service.usePoolPath("/pool-export-scoped")
+        let fixture = try ShareFixture(service: service)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let accountCookie = try #require(HTTPCookie(properties: [
+            .name: "login", .value: "account", .domain: ".115.com", .path: "/account"
+        ]))
+        let oldSession = try #require(HTTPCookie(properties: [
+            .name: "session", .value: "old", .domain: ".115.com", .path: "/"
+        ]))
+        let expiredCookie = try #require(HTTPCookie(properties: [
+            .name: "expired", .value: "old", .domain: ".115.com", .path: "/",
+            .expires: Date(timeIntervalSince1970: 1)
+        ]))
+        let account = CloudAccount(id: "original", name: "Original",
+                                   cookies: [CloudCookie(accountCookie), CloudCookie(oldSession), CloudCookie(expiredCookie)],
+                                   provider: .pan115)
+        let file = CloudDownloadCandidate(entry: fixture.entry, directoryID: "nested", subdirectories: ["folder"])
+        let drive = try await resolveDirectLinks([file], source: .drive, client: service, account: account)
+        #expect(drive.first?.url.query == "link=1")
+        #expect(drive.first?.cookie == "login=account; session=link1")
+        #expect(await service.storedDirectoryIDs == ["nested"])
+
+        let shareCookie = try #require(HTTPCookie(properties: [
+            .name: "share-login", .value: "account", .domain: ".quark.cn", .path: "/account"
+        ]))
+        let shareAccount = CloudAccount(id: "original", name: "Original",
+                                        cookies: [CloudCookie(shareCookie)], provider: .quark)
+        let share = try await resolveDirectLinks([file], source: .share(fixture.reference),
+                                                 client: service, account: shareAccount)
+        #expect(share.first?.file.subdirectories == ["folder"])
+        #expect(share.first?.cookie == "session=link1; share-login=account")
+        #expect(await service.sourceCalls == 1)
+        #expect(await service.directCalls == 1)
+        await service.useSourceFileID("wrong-file")
+        await #expect(throws: (any Error).self) {
+            try await resolveDirectLinks([file], source: .share(fixture.reference), client: service, account: shareAccount)
+        }
+        await #expect(throws: (any Error).self) {
+            try await resolveDirectLinks([file], source: .share(fixture.reference), client: service, account: account)
+        }
+    }
+
     @Test(arguments: [false, true]) @MainActor
     func verifiedLinkPoolUsesTheSameShareSource(copied: Bool) async throws {
         let service = FakeShareService()

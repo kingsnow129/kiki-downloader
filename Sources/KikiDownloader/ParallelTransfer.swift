@@ -59,6 +59,105 @@ struct LinkPoolSpeedMonitor {
     }
 }
 
+struct SlowConnectionMonitor {
+    private struct Sample {
+        var time: TimeInterval
+        var bytes: Int64
+        var slowRounds: Int
+    }
+
+    private var samples: [Int: Sample] = [:]
+
+    mutating func sample(time: TimeInterval, bytes: [Int: Int64], limited: Bool) -> [Int] {
+        if limited {
+            samples.removeAll()
+            return []
+        }
+        var rates: [Int: Double] = [:]
+        for (id, written) in bytes {
+            if let previous = samples[id], time > previous.time, written >= previous.bytes {
+                rates[id] = Double(written - previous.bytes) / (time - previous.time)
+            }
+        }
+        let fastest = rates.values.max() ?? 0
+        var next: [Int: Sample] = [:]
+        var slow: [Int] = []
+        for (id, written) in bytes {
+            let rate = rates[id]
+            let isSlow = fastest >= 128 * 1024 && rate.map { $0 < 16 * 1024 && $0 < fastest * 0.1 } == true
+            let rounds = isSlow ? (samples[id]?.slowRounds ?? 0) + 1 : 0
+            next[id] = Sample(time: time, bytes: written, slowRounds: rounds)
+            if rounds >= 5 { slow.append(id) }
+        }
+        samples = next
+        return slow
+    }
+}
+
+struct AdaptiveCloudConcurrency {
+    let maximum: Int
+    let reduced: Int
+    let floor: Double
+    private var lastTime: TimeInterval?
+    private var lastBytes: Int64 = 0
+    private var lowRounds = 0
+    private var reducedAt: TimeInterval?
+    private var baseline = 0.0
+    private var ineffective = false
+
+    init(provider: CloudProvider, maximum: Int) {
+        self.maximum = maximum
+        switch provider {
+        case .quark:
+            reduced = min(maximum, max(64, maximum / 4))
+            floor = 5 * 1024 * 1024
+        case .uc:
+            reduced = min(maximum, max(64, maximum / 4))
+            floor = 2 * 1024 * 1024
+        case .aliyun:
+            reduced = min(maximum, max(32, maximum / 2))
+            floor = 1024 * 1024
+        default:
+            reduced = maximum
+            floor = 0
+        }
+    }
+
+    mutating func sample(time: TimeInterval, bytes: Int64, active: Int, limited: Bool) -> Int? {
+        defer { lastTime = time; lastBytes = bytes }
+        guard let lastTime, time > lastTime, bytes >= lastBytes else { return nil }
+        let speed = Double(bytes - lastBytes) / (time - lastTime)
+        if limited || active < 4 {
+            lowRounds = 0
+            if reducedAt != nil {
+                reducedAt = nil
+                return maximum
+            }
+            return nil
+        }
+        if let reducedAt {
+            let elapsed = time - reducedAt
+            if speed >= floor * 1.5 || elapsed >= 60 || (elapsed >= 30 && speed < baseline * 0.8) {
+                if elapsed >= 30 && speed < baseline * 0.8 { ineffective = true }
+                self.reducedAt = nil
+                lowRounds = 0
+                return maximum
+            }
+            return nil
+        }
+        guard !ineffective, reduced < maximum, speed > 0, speed < floor else {
+            lowRounds = 0
+            return nil
+        }
+        lowRounds += 1
+        guard lowRounds >= 5 else { return nil }
+        lowRounds = 0
+        reducedAt = time
+        baseline = speed
+        return reduced
+    }
+}
+
 func isRetryableConnectionError(_ error: Error) -> Bool {
     let error = error as NSError
     guard error.domain == NSURLErrorDomain else { return false }
@@ -102,6 +201,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private let usedCachedLink: Bool
     private let usedAlternateLink: Bool
     private let connectionLimit: Int
+    private var targetConnectionLimit: Int
     private let bufferBudget: WriteBufferBudget?
     private let rateLimiter: GlobalDownloadRateLimiter
     private let bufferMegabytes: Int
@@ -120,6 +220,10 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private var speedTimer: DispatchSourceTimer?
     private var poolOffset = 0
     private var speedMonitor: LinkPoolSpeedMonitor?
+    private var slowConnectionMonitor = SlowConnectionMonitor()
+    private var slowReconnects: [Int: Int] = [:]
+    private var adaptiveConcurrency: AdaptiveCloudConcurrency?
+    private let notice: (String) -> Void
     private var playbackWindow: StoredRange?
     private var probeWindow: StoredRange?
     private var playbackScheduling = false
@@ -131,7 +235,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
          usedAlternateLink: Bool = false, connectionLimit: Int = 4,
          bufferBudget: WriteBufferBudget? = nil, rateLimiter: GlobalDownloadRateLimiter,
          bufferMegabytes: Int = 0,
-         progress: @escaping (Int64) -> Void, completed: @escaping (ParallelResult) -> Void) {
+         progress: @escaping (Int64) -> Void, notice: @escaping (String) -> Void,
+         completed: @escaping (ParallelResult) -> Void) {
         self.item = item
         self.segments = segments
         self.validator = validator
@@ -141,13 +246,18 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         self.usedCachedLink = usedCachedLink
         self.usedAlternateLink = usedAlternateLink
         self.connectionLimit = connectionLimit
+        self.targetConnectionLimit = connectionLimit
         self.bufferBudget = bufferBudget
         self.rateLimiter = rateLimiter
         self.bufferMegabytes = bufferMegabytes
         self.progress = progress
+        self.notice = notice
         self.completed = completed
         self.sizes = Array(repeating: 0, count: segments.count)
         super.init()
+        if cloudCookies != nil, item.sharedStorage == true {
+            adaptiveConcurrency = AdaptiveCloudConcurrency(provider: item.cloud, maximum: connectionLimit)
+        }
         if linkPool != nil {
             let floor: Double
             switch item.cloud {
@@ -290,7 +400,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     private func startPlaybackSegments() throws {
         guard let storage = sharedStorage, stopping == nil else { return }
-        while active.count < connectionLimit {
+        while active.count < targetConnectionLimit {
             let reserved = storage.ranges + active.values.map { StoredRange(start: $0.start, end: $0.end + 1) }
             let chunkSize: Int64
             if playbackWindow != nil || probeWindow != nil {
@@ -332,7 +442,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     private func startLegacySegments() throws {
         guard stopping == nil else { return }
-        for (index, segment) in segments.enumerated() where active.count < connectionLimit {
+        for (index, segment) in segments.enumerated() where active.count < targetConnectionLimit {
             guard !active.values.contains(where: { $0.index == index }) else { continue }
             let written = sizes[index]
             guard written < segment.end - segment.start + 1 else { continue }
@@ -448,18 +558,67 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     }
 
     private func startSpeedTimer() {
-        guard linkPool != nil else { return }
+        guard cloudCookies != nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + 2, repeating: 2)
         timer.setEventHandler { [weak self] in
             self?.queue.addOperation { [weak self] in
                 guard let self, !self.ended, self.stopping == nil, !self.active.isEmpty else { return }
+                let limited = self.rateLimiter.isEnabled || self.playbackWindow != nil || self.probeWindow != nil
+                if let target = self.adaptiveConcurrency?.sample(
+                    time: ProcessInfo.processInfo.systemUptime, bytes: self.sizes.reduce(0, +),
+                    active: self.active.count, limited: limited) {
+                    do {
+                        try self.sharedStorage?.flush()
+                        self.targetConnectionLimit = target
+                        self.notice(target < self.connectionLimit
+                            ? "持续低速，已将并发调整为 \(target)；稍后会重新评估。"
+                            : "已恢复并发上限 \(target)。")
+                        if self.active.count > target {
+                            for transfer in self.active.values.filter({ !$0.reprioritized })
+                                .prefix(self.active.count - target) {
+                                transfer.reprioritized = true
+                                transfer.task.cancel()
+                                self.rateLimiter.cancel(transfer.task)
+                            }
+                        } else if self.playbackScheduling {
+                            try self.startPlaybackSegments()
+                        }
+                    } catch {
+                        self.storageFailure = true
+                        self.stopAll(.failed("调整下载并发失败：\(error.localizedDescription)"))
+                        return
+                    }
+                }
                 let slow = self.speedMonitor?.sample(time: ProcessInfo.processInfo.systemUptime,
                                                      bytes: self.sizes.reduce(0, +),
-                                                     limited: self.rateLimiter.isEnabled
-                                                        || self.playbackWindow != nil || self.probeWindow != nil) ?? false
-                guard slow, self.item.expected - self.sizes.reduce(0, +) > 8 * 1024 * 1024,
-                      let pool = self.linkPool else { return }
+                                                     limited: limited) ?? false
+                if slow, self.item.expected - self.sizes.reduce(0, +) > 8 * 1024 * 1024,
+                   let pool = self.linkPool {
+                    do {
+                        try self.sharedStorage?.flush()
+                    } catch {
+                        self.storageFailure = true
+                        self.stopAll(.failed("保存共写文件失败：\(error.localizedDescription)"))
+                        return
+                    }
+                    self.poolOffset = (self.poolOffset + 1) % pool.links.count
+                    for transfer in self.active.values where !transfer.reprioritized {
+                        transfer.reprioritized = true
+                        transfer.task.cancel()
+                        self.rateLimiter.cancel(transfer.task)
+                    }
+                    return
+                }
+                let active = self.active.values.filter { !$0.reprioritized }
+                let bytes = Dictionary(uniqueKeysWithValues: active.map { ($0.task.taskIdentifier, $0.written) })
+                let slowIDs = Set(self.slowConnectionMonitor.sample(
+                    time: ProcessInfo.processInfo.systemUptime, bytes: bytes,
+                    limited: limited))
+                let slowTransfers = active.filter {
+                    slowIDs.contains($0.task.taskIdentifier) && self.slowReconnects[$0.index, default: 0] < 2
+                }
+                guard !slowTransfers.isEmpty else { return }
                 do {
                     try self.sharedStorage?.flush()
                 } catch {
@@ -467,8 +626,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                     self.stopAll(.failed("保存共写文件失败：\(error.localizedDescription)"))
                     return
                 }
-                self.poolOffset = (self.poolOffset + 1) % pool.links.count
-                for transfer in self.active.values where !transfer.reprioritized {
+                for transfer in slowTransfers where self.slowReconnects[transfer.index, default: 0] < 2 {
+                    self.slowReconnects[transfer.index, default: 0] += 1
                     transfer.reprioritized = true
                     transfer.task.cancel()
                     self.rateLimiter.cancel(transfer.task)

@@ -67,7 +67,9 @@ private final class AliyunTransferMockProtocol: URLProtocol {
         case "/adrive/v2/file/list_by_share":
             if body?["share_id"] as? String != "abc123" || body?["parent_file_id"] as? String != "root"
                 || request.value(forHTTPHeaderField: "x-share-token") != "share-token" { status = 400 }
-            payload = ["items": [["file_id": "source", "name": "file", "type": "file", "size": 7]]]
+            payload = ["items": [["file_id": "source", "name": "file", "type": "file", "size": 7,
+                                  "content_hash": "040F06FD774092478D450774F5BA30C5DA78ACC8",
+                                  "content_hash_name": "sha1"]]]
         case "/users/v1/users/device/create_session":
             if mode == "renew-session", request.value(forHTTPHeaderField: "Authorization") == "Bearer test-token" {
                 status = 401
@@ -97,7 +99,9 @@ private final class AliyunTransferMockProtocol: URLProtocol {
                 payload = ["items": [["file_id": "dir", "name": "dir", "type": "folder"]],
                            "next_marker": "next"]
             } else {
-                payload = ["items": [["file_id": "file", "name": "file", "type": "file", "size": 7]],
+                payload = ["items": [["file_id": "file", "name": "file", "type": "file", "size": 7,
+                                      "content_hash": "040F06FD774092478D450774F5BA30C5DA78ACC8",
+                                      "content_hash_name": "sha1"]],
                            "next_marker": ""]
             }
         case "/v2/databox/get_personal_info":
@@ -318,6 +322,8 @@ struct AliyunTransferTests {
         let entries = try await client.listDrive(directory: "0")
         #expect(entries.map(\.id) == ["dir", "file"])
         #expect(entries[0].isDirectory)
+        #expect(entries[1].contentHashes == [ContentHash.parse(
+            "040f06fd774092478d450774f5ba30c5da78acc8", algorithm: .sha1)].compactMap { $0 })
         let capacity = try await client.capacity()
         #expect(capacity.used == 5 && capacity.total == 10)
         let link = try await client.storedLink(fileID: "copy")

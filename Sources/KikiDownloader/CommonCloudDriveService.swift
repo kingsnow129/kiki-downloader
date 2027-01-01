@@ -44,7 +44,27 @@ private struct CommonCloudDeletion: Decodable {
 private struct CommonCloudDownload: Decodable {
     let fid: String?
     let url: URL?
-    enum CodingKeys: String, CodingKey { case fid, url = "download_url" }
+    let md5: String?
+    let sha1: String?
+    let sha256: String?
+    let fileMD5: String?
+    let fileSHA1: String?
+    let fileSHA256: String?
+    enum CodingKeys: String, CodingKey {
+        case fid, md5, sha1, sha256, url = "download_url"
+        case fileMD5 = "file_md5", fileSHA1 = "file_sha1", fileSHA256 = "file_sha256"
+    }
+
+    var hashes: [ContentHash] {
+        [
+            ContentHash.parse(sha256, algorithm: .sha256),
+            ContentHash.parse(fileSHA256, algorithm: .sha256),
+            ContentHash.parse(sha1, algorithm: .sha1),
+            ContentHash.parse(fileSHA1, algorithm: .sha1),
+            ContentHash.parse(md5, algorithm: .md5),
+            ContentHash.parse(fileMD5, algorithm: .md5)
+        ].compactMap { $0 }
+    }
 }
 private struct CommonCloudDownloadPayload: Decodable {
     let links: [CommonCloudDownload]
@@ -104,6 +124,7 @@ private struct CommonCloudHTTPErrorBody: Decodable {
 
 struct CommonCloudDriveService: CloudDriveService {
     private let session: CommonCloudSession
+    private let hashStore = DownloadHashStore()
     private let account: CloudAccount?
     private let provider: any CommonCloudProviderDefinition
 
@@ -293,7 +314,7 @@ struct CommonCloudDriveService: CloudDriveService {
             body: ["fids": [source.fileID], "fids_token": [source.fileToken],
                    "pwd_id": source.shareID, "stoken": source.shareToken]
         )
-        return try downloadURL(result.data?.links, fileID: source.fileID)
+        return try await downloadURL(result.data?.links, fileID: source.fileID)
     }
 
     func createTemporaryDirectory(name: String) async throws -> String {
@@ -379,7 +400,7 @@ struct CommonCloudDriveService: CloudDriveService {
         let result: CommonCloudResponse<CommonCloudDownloadPayload> = try await request(
             path: "file/download", query: query, body: ["fids": [fileID]]
         )
-        return try downloadURL(result.data?.links, fileID: fileID)
+        return try await downloadURL(result.data?.links, fileID: fileID)
     }
 
     func deleteCopy(fileID: String) async throws {
@@ -404,7 +425,9 @@ struct CommonCloudDriveService: CloudDriveService {
         try await deleteCopy(fileID: fileID)
     }
 
-    private func downloadURL(_ links: [CommonCloudDownload]?, fileID: String) throws -> URL {
+    func downloadHashes(for url: URL) async -> [ContentHash] { await hashStore.get(url) }
+
+    private func downloadURL(_ links: [CommonCloudDownload]?, fileID: String) async throws -> URL {
         let match = links?.first(where: { $0.fid == fileID })
             ?? (links?.count == 1 && links?.first?.fid == nil ? links?.first : nil)
         guard let url = match?.url,
@@ -412,6 +435,7 @@ struct CommonCloudDriveService: CloudDriveService {
               url.user == nil, url.password == nil else {
             throw CloudError.requestFailed("\(provider.title)未返回有效的下载链接。")
         }
+        await hashStore.set(match?.hashes ?? [], for: url)
         return url
     }
 

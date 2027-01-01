@@ -47,7 +47,9 @@ private final class AliyunShareMockProtocol: URLProtocol {
                 response = ["items": [["file_id": "folder", "name": "folder", "type": "folder"]],
                             "next_marker": "next"]
             } else {
-                response = ["items": [["file_id": "file", "name": "file", "type": "file", "size": 7]],
+                response = ["items": [["file_id": "file", "name": "file", "type": "file", "size": 7,
+                                      "content_hash": "040F06FD774092478D450774F5BA30C5DA78ACC8",
+                                      "content_hash_name": mode == "other-algorithm" ? "other" : "sha1"]],
                             "next_marker": ""]
             }
         } else {
@@ -90,6 +92,11 @@ struct AliyunShareTests {
         #expect(entries.map(\.id) == ["folder", "file"])
         #expect(entries[0].isDirectory)
         #expect(entries[1].size == 7)
+        #expect(entries[1].contentHashes == [ContentHash.parse(
+            "040f06fd774092478d450774f5ba30c5da78acc8", algorithm: .sha1)].compactMap { $0 })
+        let unknown = try await self.client(mode: "other-algorithm").list(
+            shareID: "abc123", token: token, directory: "0")
+        #expect(unknown[1].contentHashes.isEmpty)
     }
 
     @Test

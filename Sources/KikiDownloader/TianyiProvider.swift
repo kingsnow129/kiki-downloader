@@ -370,7 +370,11 @@ final class TianyiDriveService: CloudDriveService {
                 }
                 let size = integer(file["size"])
                 guard size.map({ $0 >= 0 }) ?? true else { throw CloudError.invalidResponse }
-                entries.append(CloudFileEntry(id: id, name: name, size: size, isDirectory: directory, token: nil))
+                var entry = CloudFileEntry(id: id, name: name, size: size, isDirectory: directory, token: nil)
+                if let hash = ContentHash.parse(string(file["md5"]), algorithm: .md5) {
+                    entry.contentHashes = [hash]
+                }
+                entries.append(entry)
             }
             if let count = integer(list["count"]), count >= 0 {
                 if entries.count >= count { return entries }

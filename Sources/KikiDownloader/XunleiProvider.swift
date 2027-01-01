@@ -212,8 +212,12 @@ final class XunleiDriveService: CloudDriveService {
                 }
                 let size = number(file["size"])
                 guard size.map({ $0 >= 0 }) ?? true else { throw CloudError.invalidResponse }
-                entries.append(CloudFileEntry(id: id, name: name, size: size,
-                                              isDirectory: kind == "drive#folder" || kind == "folder", token: nil))
+                var entry = CloudFileEntry(id: id, name: name, size: size,
+                                           isDirectory: kind == "drive#folder" || kind == "folder", token: nil)
+                if let hash = ContentHash.parse(file["hash"] as? String, algorithm: .md5) {
+                    entry.contentHashes = [hash]
+                }
+                entries.append(entry)
             }
             guard let next = result["next_page_token"] as? String, !next.isEmpty else {
                 if path == "/drive/v1/files", !usingCursor, files.count == 100 {

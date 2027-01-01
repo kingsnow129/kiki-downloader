@@ -47,7 +47,12 @@ private struct AliyunDrivePage: Decodable {
         let name: String
         let type: String
         let size: Int64?
-        enum CodingKeys: String, CodingKey { case fileID = "file_id", name, type, size }
+        let contentHash: String?
+        let contentHashName: String?
+        enum CodingKeys: String, CodingKey {
+            case fileID = "file_id", name, type, size
+            case contentHash = "content_hash", contentHashName = "content_hash_name"
+        }
     }
     let items: [Entry]
     let nextMarker: String?
@@ -131,8 +136,13 @@ actor AliyunTransferClient {
                 guard !entry.fileID.isEmpty, !entry.name.isEmpty,
                       entry.type == "file" || entry.type == "folder",
                       entry.size.map({ $0 >= 0 }) ?? true else { throw CloudError.invalidResponse }
-                files.append(CloudFileEntry(id: entry.fileID, name: entry.name, size: entry.size,
-                                            isDirectory: entry.type == "folder", token: nil))
+                var file = CloudFileEntry(id: entry.fileID, name: entry.name, size: entry.size,
+                                          isDirectory: entry.type == "folder", token: nil)
+                if entry.contentHashName == nil || entry.contentHashName?.uppercased() == "SHA1",
+                   let hash = ContentHash.parse(entry.contentHash, algorithm: .sha1) {
+                    file.contentHashes = [hash]
+                }
+                files.append(file)
             }
             guard let next = response.nextMarker, !next.isEmpty else { return files }
             guard seenMarkers.insert(next).inserted else {

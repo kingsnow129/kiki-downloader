@@ -163,7 +163,8 @@ private final class Pan115LinkMockProtocol: URLProtocol {
             }
             let responseBody: [String: Any]
             if url.path == "/app/share/downurl", payload["file_id"] == "source" {
-                responseBody = ["file_id": "source", "url": ["url": "https://cdn.example.test/files/video"]]
+                responseBody = ["file_id": "source", "url": ["url": "https://cdn.example.test/files/video"],
+                                "sha1": "040F06FD774092478D450774F5BA30C5DA78ACC8"]
             } else if url.path == "/app/chrome/downurl", payload["pickcode"] == "pickcode" {
                 responseBody = ["copy": ["url": ["url": "https://cdn.example.test/files/video"]]]
             } else {
@@ -292,6 +293,8 @@ struct Pan115ProviderTests {
         #expect(link.absoluteString == "https://cdn.example.test/files/video")
         #expect(cookie.name == "guest" && cookie.value == "temporary")
         #expect(cookie.host == "cdn.example.test" && cookie.path == "/files/video")
+        #expect(await service.downloadHashes(for: link) == [ContentHash.parse(
+            "040f06fd774092478d450774f5ba30c5da78acc8", algorithm: .sha1)].compactMap { $0 })
         #expect(try await service.downloadCookie(for: URL(string: "https://other.example.test/files/video")!) == nil)
         #expect(try await service.storedLink(fileID: "copy", directoryID: "temp") == link)
     }

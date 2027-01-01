@@ -125,6 +125,8 @@ struct DownloadItem: Identifiable, Codable {
     var retryNotice: String?
     var retryNotBefore: Date?
     var linkPoolEnabled: Bool?
+    var contentHashes: [ContentHash]?
+    var verificationPending: Bool?
     var cloudShare: CloudShareDownloadState?
     var cloudDrive: CloudDriveDownloadState?
 
@@ -267,6 +269,7 @@ func shareDownload412Message(responseURL: URL?, request: URLRequest?, provider: 
 
 final class DownloadManager: NSObject, ObservableObject {
     private static let sharedCleanupWaiting = "共享中转副本可能仍被其他任务使用，已保留；相关任务结束后可重试清理。"
+    private static let cloudConnectionBudget = 2_048
     @Published private(set) var items: [DownloadItem] = []
     @Published var directory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
     @Published var input = ""
@@ -287,6 +290,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var storageAvailable = true
     private var transfers: [UUID: Transfer] = [:]
     private var parallelTransfers: [UUID: (token: UUID, transfer: ParallelTransfer)] = [:]
+    private var verifications: [UUID: Task<IntegrityVerificationResult, Error>] = [:]
     private var linkPools: [UUID: VerifiedCloudLinkPool] = [:]
     private var linkPoolNotices: [UUID: String] = [:]
     private var cloudPlaybackProbes: [UUID: (token: UUID, probe: CloudPlaybackProbe)] = [:]
@@ -301,6 +305,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private struct DiskReservation {
         let media: DiskMediaDetector.Result
         let connectionLimit: Int?
+        let provider: CloudProvider?
+        let providerConnections: Int
     }
     private static let diskDetectionQueue = DispatchQueue(label: "kiki.disk-detection", qos: .utility)
     private var diskDetectionGeneration = 0
@@ -444,6 +450,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
                 var item = DownloadItem(id: UUID(), url: url, directory: target,
                                         name: DownloadUtilities.safeFilename(file.entry.name), status: .queued)
+                item.contentHashes = file.entry.contentHashes.isEmpty ? nil : file.entry.contentHashes
                 item.parallelDisabled = true
                 if let reference {
                     var state = CloudShareDownloadState(accountID: accountID, reference: reference,
@@ -674,6 +681,12 @@ final class DownloadManager: NSObject, ObservableObject {
     func pause(_ id: UUID) {
         guard let index = index(for: id) else { return }
         cancelPlaybackPriority(id)
+        if items[index].status == .finishing, let verification = verifications[id] {
+            items[index].status = .pausing
+            verification.cancel()
+            _ = saveOrReport()
+            return
+        }
         if items[index].status == .queued {
             items[index].status = .paused
             _ = saveOrReport()
@@ -758,6 +771,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     accountID: account.id, reference: share.reference, directoryID: share.directoryID,
                     fileID: share.fileID, fileSize: share.fileSize, phase: share.phase
                 )
+                items[index].contentHashes = nil
             }
             items[index].status = .queued
             items[index].received = 0
@@ -771,6 +785,7 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].parallelDisabled = items[index].isCloudTask ? true : nil
             items[index].sharedStorage = nil
             items[index].notice = nil
+            items[index].verificationPending = nil
             items[index].spaceNotice = nil
             items[index].retryNotice = nil
             items[index].recoverMissingCopyOnStart = items[index].cloudDrive == nil
@@ -791,7 +806,11 @@ final class DownloadManager: NSObject, ObservableObject {
     func cancel(_ id: UUID) {
         guard let index = index(for: id) else { return }
         cancelPlaybackPriority(id)
-        if items[index].status == .downloading, let transfer = transfers[id] {
+        if items[index].status == .finishing, let verification = verifications[id] {
+            items[index].status = .cancelling
+            verification.cancel()
+            _ = saveOrReport()
+        } else if items[index].status == .downloading, let transfer = transfers[id] {
             items[index].status = .cancelling
             transfer.task.cancel()
             rateLimiter.cancel(transfer.task)
@@ -889,7 +908,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     var hasActiveTransfers: Bool {
         !transfers.isEmpty || !parallelTransfers.isEmpty || !sharePreparations.isEmpty
-            || !shareCleanups.isEmpty || !retryTimers.isEmpty
+            || !shareCleanups.isEmpty || !retryTimers.isEmpty || !verifications.isEmpty
     }
 
     func pauseForTermination(completion: @escaping (String?) -> Void) {
@@ -900,13 +919,17 @@ final class DownloadManager: NSObject, ObservableObject {
         isPreparingToQuit = true
         terminationError = nil
         terminationCompletion = completion
-        let active = items.filter { $0.status == .downloading || $0.status == .waitingRetry || $0.status == .queued }.map(\.id)
+        let active = items.filter {
+            $0.status == .downloading || $0.status == .waitingRetry || $0.status == .queued
+                || ($0.status == .finishing && verifications[$0.id] != nil)
+        }.map(\.id)
         for id in active { pause(id) }
         finishTerminationIfReady()
     }
 
     private func finishTerminationIfReady() {
         guard transfers.isEmpty, parallelTransfers.isEmpty, sharePreparations.isEmpty, shareCleanups.isEmpty,
+              verifications.isEmpty,
               let completion = terminationCompletion else { return }
         var error = terminationError
         if !saveOrReport() {
@@ -1033,6 +1056,12 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard items[index].status == .queued, let media = queuedDiskMedia[items[index].id] else {
                     return false
                 }
+                if items[index].isCloudTask {
+                    let provider = items[index].cloud
+                    let reserved = diskReservations.values.filter { $0.provider == provider }
+                        .reduce(0) { $0 + $1.providerConnections }
+                    guard reserved < Self.cloudConnectionBudget else { return false }
+                }
                 return !diskReservations.values.contains { reservation in
                     guard media.isHDD || reservation.media.isHDD else { return false }
                     // Unknown devices may overlap any active mechanical disk.
@@ -1046,8 +1075,19 @@ final class DownloadManager: NSObject, ObservableObject {
             linkPools[id] = nil
             linkPoolNotices[id] = nil
             let recoverMissingCopy = items[index].recoverMissingCopyOnStart == true
-            diskReservations[id] = DiskReservation(media: media,
-                                                   connectionLimit: media.isHDD ? networkSettings.hddConnectionLimit : nil)
+            let provider = items[index].isCloudTask ? items[index].cloud : nil
+            let configured = connectionLimit(for: provider)
+            let fileSize = items[index].cloudShare?.fileSize ?? items[index].cloudDrive?.fileSize
+            let requested = provider != nil && fileSize.map({ $0 < 4_194_304 }) == true ? 1 : configured
+            let diskLimit = media.isHDD ? networkSettings.hddConnectionLimit : requested
+            let reserved = provider.map { cloud in
+                diskReservations.values.filter { $0.provider == cloud }.reduce(0) { $0 + $1.providerConnections }
+            } ?? 0
+            let providerConnections = provider == nil ? 0
+                : min(requested, diskLimit, Self.cloudConnectionBudget - reserved)
+            let limit = provider == nil ? (media.isHDD ? diskLimit : nil) : providerConnections
+            diskReservations[id] = DiskReservation(media: media, connectionLimit: limit,
+                                                   provider: provider, providerConnections: providerConnections)
             queuedDiskMedia[id] = nil
             items[index].linkPoolEnabled = networkSettings.linkPoolEnabled && networkSettings.linkPoolConfirmed
             items[index].status = .downloading
@@ -1057,7 +1097,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 diskReservations[id] = nil
                 return
             }
-            if recoverMissingCopy {
+            if items[index].verificationPending == true {
+                finishDownload(id)
+            } else if recoverMissingCopy {
                 startSharePreparation(id, recoverMissingCopy: true)
             } else if items[index].isCloudTask {
                 startCloudPreparation(id)
@@ -1371,6 +1413,20 @@ final class DownloadManager: NSObject, ObservableObject {
         else { startSharePreparation(id) }
     }
 
+    private func recordDownloadHashes(_ hashes: [ContentHash], for id: UUID) throws {
+        guard !hashes.isEmpty, let index = index(for: id) else { return }
+        var saved = items[index].contentHashes ?? []
+        for hash in hashes {
+            if saved.contains(where: { $0.algorithm == hash.algorithm && $0.value != hash.value }) {
+                if items[index].cloud == .quark { continue }
+                throw CloudError.requestFailed("网盘返回的文件哈希与之前的记录不一致，已保留未完成文件。")
+            }
+            if !saved.contains(hash) { saved.append(hash) }
+        }
+        items[index].contentHashes = saved
+        try persist()
+    }
+
     private func startDrivePreparation(_ id: UUID, alternateLink: Bool = false, previousFailure: String? = nil,
                                        refreshURL: URL? = nil, forceRefresh: Bool = false) {
         guard sharePreparations[id] == nil else { return }
@@ -1410,7 +1466,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 ? client.alternateStoredLink(fileID: state.fileID, directoryID: state.directoryID)
                 : client.storedLink(fileID: state.fileID, directoryID: state.directoryID))
             let downloadCookie = try await client.downloadCookie(for: url)
+            let hashes = await client.downloadHashes(for: url)
             if stopSharePreparationIfNeeded(id) { return }
+            try recordDownloadHashes(hashes, for: id)
             if alternateLink, refreshURL == nil, let index = self.index(for: id), items[index].url == url {
                 throw CloudError.requestFailed("备用入口返回相同链接，未重复下载。")
             }
@@ -1531,7 +1589,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 do {
                     let url = try await client.storedLink(fileID: copyID)
                     let downloadCookie = try await client.downloadCookie(for: url)
+                    let hashes = await client.downloadHashes(for: url)
                     if stopSharePreparationIfNeeded(id) { return }
+                    try recordDownloadHashes(hashes, for: id)
                     try await beginShareDownload(id, url: url, account: account, downloadCookie: downloadCookie)
                     return
                 } catch is XunleiDriveService.MissingItem {
@@ -1552,10 +1612,10 @@ final class DownloadManager: NSObject, ObservableObject {
             if phase == .direct || phase == .transfer {
                 source = try await client.source(share: state.reference, directory: state.directoryID,
                                                  fileID: state.fileID)
+                guard source?.fileID == state.fileID, source?.shareID == state.reference.id else {
+                    throw CloudError.requestFailed("无法确认分享文件来源，未开始下载。")
+                }
                 if let current = index(for: id), items[current].sharedStorage == true {
-                    guard source?.fileID == state.fileID, source?.shareID == state.reference.id else {
-                        throw CloudError.invalidResponse
-                    }
                     if let size = source?.fileSize, size != items[current].expected {
                         throw CloudError.requestFailed("分享文件大小已改变，未完成文件已保留。")
                     }
@@ -1580,9 +1640,11 @@ final class DownloadManager: NSObject, ObservableObject {
                 if stopSharePreparationIfNeeded(id) { return }
                 if let directURL {
                     let downloadCookie = try await client.downloadCookie(for: directURL)
-                    let sameSource = source.fileID == state.fileID && source.shareID == state.reference.id
+                    let hashes = await client.downloadHashes(for: directURL)
+                    if stopSharePreparationIfNeeded(id) { return }
+                    try recordDownloadHashes(hashes, for: id)
                     try await beginShareDownload(id, url: directURL, account: account, downloadCookie: downloadCookie,
-                                                 poolSource: !forceRefresh && sameSource ? .direct(source) : nil,
+                                                 poolSource: !forceRefresh ? .direct(source) : nil,
                                                  poolClient: client)
                     return
                 }
@@ -1665,7 +1727,9 @@ final class DownloadManager: NSObject, ObservableObject {
                     ? client.alternateStoredLink(fileID: copiedID, directoryID: directoryID)
                     : client.storedLink(fileID: copiedID, directoryID: directoryID))
                 let downloadCookie = try await client.downloadCookie(for: url)
+                let hashes = await client.downloadHashes(for: url)
                 if stopSharePreparationIfNeeded(id) { return }
+                try recordDownloadHashes(hashes, for: id)
                 if alternateLink, refreshURL == nil, let index = self.index(for: id), items[index].url == url {
                     throw CloudError.requestFailed("备用入口返回相同链接，未重复下载。")
                 }
@@ -2065,6 +2129,7 @@ final class DownloadManager: NSObject, ObservableObject {
             items[index].parallelDisabled = nil
             items[index].sharedStorage = nil
             items[index].recoverMissingCopyOnStart = nil
+            items[index].verificationPending = nil
             items[index].notice = nil
             items[index].spaceNotice = nil
             items[index].retryNotice = nil
@@ -2227,6 +2292,12 @@ final class DownloadManager: NSObject, ObservableObject {
             guard let self, self.parallelTransfers[id]?.token == token,
                   let index = self.index(for: id) else { return }
             self.items[index].received = received
+        }, notice: { [weak self] message in
+            DispatchQueue.main.async {
+                guard let self, self.parallelTransfers[id]?.token == token,
+                      let index = self.index(for: id) else { return }
+                self.items[index].notice = message
+            }
         }, completed: { [weak self] result in
             self?.finishParallel(id, token: token, result: result)
         })
@@ -2884,12 +2955,96 @@ extension DownloadManager: URLSessionDataDelegate {
 
     private func finishDownload(_ id: UUID) {
         guard let index = index(for: id) else { return }
-        if downloadStorageSettings.strictVerify {
-            items[index].status = .paused
-            items[index].error = "严格校验尚未接入可信来源哈希，未保存完成文件。请在设置中关闭严格校验后继续。"
-            _ = saveOrReport()
+        guard downloadStorageSettings.strictVerify else {
+            items[index].verificationPending = nil
+            finishVerifiedDownload(id)
             return
         }
+        let hashes = items[index].contentHashes ?? []
+        guard !hashes.isEmpty else {
+            finishWithoutHashVerification(id, reason: "没有可用的来源哈希")
+            return
+        }
+        let file = items[index].partialURL
+        let operation: () async throws -> IntegrityVerificationResult
+        if items[index].isCloudTask && items[index].cloud == .quark {
+            let accountID = items[index].cloudShare?.accountID ?? items[index].cloudDrive?.accountID
+            guard let accountID, let validator = items[index].validator, let finalURL = items[index].validatorURL,
+                  items[index].expected > 0 else {
+                finishWithoutHashVerification(id, reason: "夸克来源哈希不可靠，缺少安全抽样所需的账号或来源标识")
+                return
+            }
+            let accountLookup = cloudAccountLookup
+            let url = items[index].url
+            let expected = items[index].expected
+            let configurations = (0..<4).map { _ in shareSessionConfiguration() }
+            operation = {
+                guard let account = await MainActor.run(body: { accountLookup?(accountID) }),
+                      account.cloud == .quark else { return .sampleUnavailable }
+                let cookies = try CloudCookieJar(account: account,
+                                                 storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+                return try await sampleCloudIntegrity(file: file, url: url, finalURL: finalURL, cookies: cookies,
+                                                      validator: validator, expected: expected,
+                                                      configurations: configurations)
+            }
+        } else {
+            operation = { try verifyContentHashes(hashes, file: file) ? .hashMatched : .mismatch }
+        }
+        items[index].status = .finishing
+        items[index].destination = nil
+        items[index].verificationPending = true
+        guard saveOrReport() else {
+            items[index].status = .paused
+            items[index].error = "无法保存任务记录，已停止校验。"
+            return
+        }
+        let verification = Task.detached(priority: .utility) {
+            try await operation()
+        }
+        verifications[id] = verification
+        Task { @MainActor in
+            let result = await verification.result
+            self.verifications[id] = nil
+            guard let index = self.index(for: id) else {
+                self.finishTerminationIfReady()
+                return
+            }
+            if self.items[index].status == .pausing {
+                self.items[index].status = .paused
+                _ = self.saveOrReport()
+            } else if self.items[index].status == .cancelling {
+                self.finishCancellation(id)
+            } else {
+                switch result {
+                case .success(.hashMatched):
+                    self.items[index].verificationPending = nil
+                    let notice = "严格校验通过：文件哈希与来源一致。"
+                    self.items[index].notice = [self.items[index].notice, notice].compactMap { $0 }.joined(separator: " ")
+                    self.finishVerifiedDownload(id)
+                case .success(.sampleMatched(let matched, let total)):
+                    self.finishWithoutHashVerification(id, reason: "夸克来源哈希不可靠，\(matched)/\(total) 段远端抽样一致")
+                case .success(.sampleUnavailable):
+                    self.finishWithoutHashVerification(id, reason: "夸克来源哈希不可靠，远端抽样不可用")
+                case .success(.mismatch):
+                    self.items[index].verificationPending = nil
+                    self.items[index].status = .failed
+                    self.items[index].error = "严格校验失败：文件哈希或抽样内容与来源不一致，未完成文件已保留。"
+                    _ = self.saveOrReport()
+                case .failure(let error):
+                    self.items[index].status = .paused
+                    self.items[index].error = "无法完成文件哈希校验，未完成文件已保留：\(error.localizedDescription)"
+                    _ = self.saveOrReport()
+                }
+            }
+            self.finishTerminationIfReady()
+        }
+    }
+
+    private func finishWithoutHashVerification(_ id: UUID, reason: String) {
+        guard let index = index(for: id) else { return }
+        let notice = "严格校验降级：\(reason)，未完成哈希校验。"
+        items[index].notice = [items[index].notice, notice].compactMap { $0 }.joined(separator: " ")
+        items[index].verificationPending = nil
         finishVerifiedDownload(id)
     }
 

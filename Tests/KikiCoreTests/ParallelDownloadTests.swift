@@ -4,6 +4,55 @@ import Testing
 
 struct ParallelDownloadTests {
     @Test
+    func adaptiveCloudConcurrencyReducesAndRestoresWithoutFightingUserLimits() {
+        var adaptive = AdaptiveCloudConcurrency(provider: .quark, maximum: 256)
+        #expect(adaptive.sample(time: 0, bytes: 0, active: 256, limited: false) == nil)
+        for round in 1...4 {
+            #expect(adaptive.sample(time: Double(round * 2), bytes: Int64(round * 1_000_000),
+                                    active: 256, limited: false) == nil)
+        }
+        #expect(adaptive.sample(time: 10, bytes: 5_000_000, active: 256, limited: false) == 64)
+        #expect(adaptive.sample(time: 12, bytes: 6_000_000, active: 64, limited: true) == 256)
+
+        var ineffective = AdaptiveCloudConcurrency(provider: .aliyun, maximum: 128)
+        _ = ineffective.sample(time: 0, bytes: 0, active: 128, limited: false)
+        for round in 1...5 {
+            _ = ineffective.sample(time: Double(round * 2), bytes: Int64(round * 1_000_000),
+                                   active: 128, limited: false)
+        }
+        #expect(ineffective.sample(time: 40, bytes: 5_300_000, active: 64, limited: false) == 128)
+        for round in 1...6 {
+            #expect(ineffective.sample(time: Double(40 + round * 2), bytes: Int64(5_300_000 + round * 1_000_000),
+                                       active: 128, limited: false) == nil)
+        }
+        var unchanged = AdaptiveCloudConcurrency(provider: .quark, maximum: 4)
+        for round in 0...6 {
+            #expect(unchanged.sample(time: Double(round * 2), bytes: Int64(round * 1_000),
+                                     active: 4, limited: false) == nil)
+        }
+    }
+
+    @Test
+    func slowConnectionMonitorRequiresSustainedDifferenceAndResetsWhenLimited() {
+        var monitor = SlowConnectionMonitor()
+        for round in 0...4 {
+            #expect(monitor.sample(time: Double(round * 2),
+                                   bytes: [1: Int64(round * 1_000), 2: Int64(round * 400_000)],
+                                   limited: false).isEmpty)
+        }
+        #expect(monitor.sample(time: 10, bytes: [1: 5_000, 2: 2_000_000], limited: false) == [1])
+        #expect(monitor.sample(time: 12, bytes: [1: 6_000, 2: 2_400_000], limited: true).isEmpty)
+        #expect(monitor.sample(time: 14, bytes: [1: 7_000, 2: 2_800_000], limited: false).isEmpty)
+
+        var uniformlySlow = SlowConnectionMonitor()
+        for round in 0...8 {
+            #expect(uniformlySlow.sample(time: Double(round * 2),
+                                          bytes: [1: Int64(round * 1_000), 2: Int64(round * 2_000)],
+                                          limited: false).isEmpty)
+        }
+    }
+
+    @Test
     func linkPoolSpeedMonitorRequiresWarmupAndSustainedSlowdown() {
         var monitor = LinkPoolSpeedMonitor(floor: 1_000)
         let samples: [(TimeInterval, Int64, Bool)] = [
@@ -161,25 +210,14 @@ struct ParallelDownloadTests {
         manager.resume(id)
         for _ in 0..<1_000 {
             if let item = manager.items.first(where: { $0.id == id }),
-               item.status == .paused || item.status == .failed { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        let awaiting = try #require(manager.items.first(where: { $0.id == id }))
-        #expect(awaiting.status == .paused, "\(awaiting.error ?? "")")
-        #expect(awaiting.received == 4_194_304)
-        #expect(awaiting.error?.contains("可信来源哈希") == true)
-        let ranges = try SharedParallelStorage.readRanges(item: awaiting, segments: #require(awaiting.segments))
-        #expect(ranges == [StoredRange(start: 0, end: 4_194_304)])
-        manager.setDownloadStorageSettings(DownloadStorageSettings(strictVerify: false))
-        manager.resume(id)
-        for _ in 0..<1_000 {
-            if let item = manager.items.first(where: { $0.id == id }),
                item.status == .completed || item.status == .failed { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         let completed = try #require(manager.items.first(where: { $0.id == id }))
         #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(completed.notice?.contains("未完成哈希校验") == true)
         #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 120, count: 4_194_304))
+        manager.setDownloadStorageSettings(DownloadStorageSettings(strictVerify: false))
 
         settings.maxTotalSpeedBytesPerSecond = 1_024
         manager.setNetworkSettings(settings)

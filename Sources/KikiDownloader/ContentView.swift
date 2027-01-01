@@ -16,6 +16,18 @@ private struct AppToast: Identifiable, Equatable {
     let message: String
 }
 
+private enum DirectLinkOrigin {
+    case drive(accountID: String, provider: CloudProvider)
+    case share(accountID: String, reference: CloudShareReference)
+}
+
+private struct DirectLinkResult: Identifiable {
+    let id = UUID()
+    let items: [DirectLinkItem]
+    let provider: CloudProvider
+    let origin: DirectLinkOrigin
+}
+
 private struct AppDialog: Identifiable {
     let id = UUID()
     let title: String
@@ -91,6 +103,133 @@ private struct AppTipCarousel: View {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled else { return }
             state.index = (state.index + 1) % tips.count
+        }
+    }
+}
+
+@MainActor
+private final class DirectLinkSheetState: ObservableObject {
+    @Published var format: DirectLinkFormat = .plain
+    @Published var error: String?
+    @Published var notice: String?
+}
+
+private struct DirectLinkSheet: View {
+    let result: DirectLinkResult
+    let onDownload: () -> String?
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var state = DirectLinkSheetState()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("获取直链").font(.headline)
+                Spacer()
+                Button { dismiss() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
+            Text("共 \(result.items.count) 个文件 · 直链可能过期或包含凭证，请勿随意分享")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("导出格式", selection: $state.format) {
+                ForEach(DirectLinkFormat.allCases) { value in Text(value.rawValue).tag(value) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(Array(result.items.enumerated()), id: \.offset) { _, item in
+                        HStack(spacing: 12) {
+                            Image(systemName: "doc")
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.file.entry.name).font(.callout.weight(.medium)).lineLimit(1)
+                                let details = item.file.subdirectories
+                                    + (item.file.entry.size.map {
+                                        [ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)]
+                                    } ?? [])
+                                if !details.isEmpty {
+                                    Text(details.joined(separator: " / "))
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .textBackgroundColor).opacity(0.45),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            .frame(minHeight: 120, maxHeight: 280)
+            Text(state.format == .plain
+                 ? "纯直链不含 Cookie，部分网盘需要额外的下载凭证。"
+                 : state.format == .motrix
+                    ? "按字段粘贴到 Motrix；请留意 Cookie 和重定向的风险。"
+                    : "命令可能包含完整 Cookie，并按下载器默认规则跟随重定向。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let error = state.error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            } else if let notice = state.notice {
+                Text(notice).font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            HStack {
+                Button("下载文件") { state.error = onDownload() }
+                    .buttonStyle(DownloadSecondaryButtonStyle())
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .buttonStyle(DownloadSecondaryButtonStyle())
+                Button("复制") { copy() }
+                    .buttonStyle(DownloadSecondaryButtonStyle())
+                Button("导出直链") { export() }
+                    .buttonStyle(DownloadPrimaryButtonStyle())
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
+    private func confirmSensitiveExport() -> Bool {
+        guard state.format != .plain, result.items.contains(where: { $0.cookie != nil }) else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "导出内容包含 Cookie"
+        alert.informativeText = "导出内容可能包含完整的账号 Cookie，重定向时 Cookie 可能发送给其他地址。请确认链接来源可信，不要分享导出文件、剪贴板内容或终端历史。"
+        alert.addButton(withTitle: "继续")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func copy() {
+        guard confirmSensitiveExport() else { return }
+        let text = formatDirectLinks(result.items, provider: result.provider, format: state.format)
+        NSPasteboard.general.clearContents()
+        guard NSPasteboard.general.setString(text, forType: .string) else {
+            state.error = "无法写入系统剪贴板。"
+            return
+        }
+        state.error = nil
+        state.notice = "已复制 \(result.items.count) 条。"
+    }
+
+    private func export() {
+        guard confirmSensitiveExport() else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldLabel = "导出文件"
+        panel.nameFieldStringValue = "Kiki-直链.txt"
+        panel.allowedContentTypes = [.plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try writeDirectLinkExport(formatDirectLinks(result.items, provider: result.provider, format: state.format), to: url)
+            state.error = nil
+            state.notice = "已导出 \(result.items.count) 条。"
+        } catch {
+            state.error = "无法导出直链：\(error.localizedDescription)"
         }
     }
 }
@@ -643,6 +782,7 @@ private final class SidebarState: ObservableObject {
     @Published var threadDraft = 4
     @Published var diskMediaDraft = DiskMediaMode.auto
     @Published var confirmDiskMedia = false
+    @Published var directLinks: DirectLinkResult?
 
     func showToast(_ message: String) {
         toast = AppToast(message: message)
@@ -665,6 +805,7 @@ private final class CloudShareViewState: ObservableObject {
     @Published var shareError: String?
     @Published var shareNotice: String?
     @Published var shareLoading = false
+    @Published var fetchingLinks = false
     @Published var libraryPanel: ShareLibraryPanel?
     @Published var libraryError: String?
     @Published var showingQRScanner = false
@@ -690,6 +831,7 @@ private final class CloudDriveViewState: ObservableObject {
     @Published var searchExpanded = false
     @Published var error: String?
     @Published var loading = false
+    @Published var fetchingLinks = false
     var request: Task<Void, Never>?
     var requestID = UUID()
 
@@ -842,6 +984,7 @@ struct ContentView: View {
         }
         .disabled(manager.isPreparingToQuit)
         .onChange(of: cloudAccounts.revision) { _ in
+            sidebar.directLinks = nil
             cancelShareRequest()
             if share.shareAccountID != nil || share.shareReference == nil {
                 share.shareReference = nil
@@ -911,6 +1054,23 @@ struct ContentView: View {
             AppDialogView(dialog: dialog) {
                 sidebar.dialog = nil
             }
+        }
+        .sheet(item: $sidebar.directLinks) { result in
+            DirectLinkSheet(result: result, onDownload: {
+                let files = result.items.map(\.file)
+                let added: Bool
+                switch result.origin {
+                case .drive(let accountID, let provider):
+                    added = manager.addDriveFiles(files, accountID: accountID, provider: provider)
+                case .share(let accountID, let reference):
+                    added = manager.addShares(reference, files: files, accountID: accountID)
+                }
+                if added {
+                    sidebar.directLinks = nil
+                    sidebar.selection = .tasks
+                }
+                return added ? nil : (manager.inputError ?? "无法创建下载任务。")
+            })
         }
     }
 
@@ -1229,7 +1389,7 @@ struct ContentView: View {
                         Button("下载全部") { downloadShares(nil) }
                             .disabled(share.shareReference == nil || share.shareEntries.isEmpty || share.shareLoading)
                             .buttonStyle(DownloadSecondaryButtonStyle())
-                        Button("获取直链") { exportShareDirectLinks(share.selectedEntries) }
+                        Button(share.fetchingLinks ? "获取中…" : "获取直链") { exportShareDirectLinks(share.selectedEntries) }
                             .disabled(share.shareReference == nil || share.selectedEntries.isEmpty || share.shareLoading)
                             .buttonStyle(DownloadSecondaryButtonStyle())
                     }
@@ -1424,8 +1584,8 @@ struct ContentView: View {
                             .disabled(drive.accountID == nil || drive.entries.isEmpty || drive.loading)
                             .buttonStyle(DownloadSecondaryButtonStyle())
                     }
-                    Button("获取直链（个人网盘暂不支持）") {}
-                        .disabled(true)
+                    Button(drive.fetchingLinks ? "获取中…" : "获取直链") { exportDriveDirectLinks(drive.selection) }
+                        .disabled(readOnly || drive.accountID == nil || drive.selection.isEmpty || drive.loading)
                         .buttonStyle(DownloadSecondaryButtonStyle())
                 }
                 .padding(.top, 24)
@@ -1443,6 +1603,7 @@ struct ContentView: View {
         drive.request?.cancel()
         drive.request = nil
         drive.loading = false
+        drive.fetchingLinks = false
     }
 
     private func loadDriveDirectory(_ path: [CloudShareDirectory], resetFilter: Bool = true) {
@@ -1520,6 +1681,48 @@ struct ContentView: View {
             }
         } catch {
             drive.error = "无法准备下载：\(error.localizedDescription)"
+        }
+    }
+
+    private func exportDriveDirectLinks(_ selection: Set<String>) {
+        guard !drive.loading, let directory = drive.path.last,
+              let account = cloudAccounts.accounts.first(where: {
+                  $0.id == cloudAccounts.selectedID && $0.id == drive.accountID
+              }) else {
+            drive.error = "账号不可用，请重新读取网盘。"
+            return
+        }
+        let entries = shareEntriesForDownload(drive.entries, selection: selection)
+        guard !entries.isEmpty else { return }
+        do {
+            let client = try CloudProviders.service(account: account)
+            cancelDriveRequest()
+            let requestID = drive.requestID
+            let revision = cloudAccounts.revision
+            drive.loading = true
+            drive.fetchingLinks = true
+            drive.error = nil
+            drive.request = Task { @MainActor in
+                do {
+                    let files = try await collectShareFiles(entries, directoryID: directory.id) {
+                        try await client.listDrive(directory: $0)
+                    }
+                    guard !files.isEmpty else { throw CloudError.requestFailed("选中的文件夹中没有可取链的文件。") }
+                    let items = try await resolveDirectLinks(files, source: .drive, client: client, account: account)
+                    guard !Task.isCancelled, drive.requestID == requestID, cloudAccounts.revision == revision else { return }
+                    drive.loading = false
+                    drive.fetchingLinks = false
+                    sidebar.directLinks = DirectLinkResult(items: items, provider: account.cloud,
+                                                          origin: .drive(accountID: account.id, provider: account.cloud))
+                } catch {
+                    guard !Task.isCancelled, drive.requestID == requestID, cloudAccounts.revision == revision else { return }
+                    drive.loading = false
+                    drive.fetchingLinks = false
+                    drive.error = "无法获取直链：\(error.localizedDescription)"
+                }
+            }
+        } catch {
+            drive.error = "无法获取直链：\(error.localizedDescription)"
         }
     }
 
@@ -1659,17 +1862,10 @@ struct ContentView: View {
             share.shareError = "分享不可用，请重新解析。"
             return
         }
-        guard let downloadClient = client as? any CloudDownloadService else {
-            share.shareError = "此网盘暂不支持导出直链。"
-            return
-        }
-        let hasAccount: Bool
-        if let accountID = share.shareAccountID {
-            hasAccount = cloudAccounts.accounts.contains { $0.id == accountID && $0.cloud == reference.cloud }
-        } else {
-            hasAccount = cloudAccounts.account(for: reference.cloud) != nil
-        }
-        guard hasAccount else {
+        let account = share.shareAccountID.flatMap { id in
+            cloudAccounts.accounts.first { $0.id == id && $0.cloud == reference.cloud }
+        } ?? (share.shareAccountID == nil ? cloudAccounts.account(for: reference.cloud) : nil)
+        guard let account else {
             share.shareError = cloudAccounts.error ?? "获取直链前请先在“账号”中登录\(reference.cloud.title)账号。"
             return
         }
@@ -1682,10 +1878,12 @@ struct ContentView: View {
         let requestID = share.shareRequestID
         let accountRevision = cloudAccounts.revision
         share.shareLoading = true
+        share.fetchingLinks = true
         share.shareError = nil
         share.shareNotice = nil
         share.shareRequest = Task { @MainActor in
             do {
+                let downloadClient = try CloudProviders.service(account: account)
                 let files = try await collectShareFiles(entries, directoryID: directory.id) {
                     try await client.list(share: reference, token: token, directory: $0)
                 }
@@ -1693,28 +1891,23 @@ struct ContentView: View {
                       cloudAccounts.revision == accountRevision else { return }
                 guard !files.isEmpty else {
                     share.shareLoading = false
+                    share.fetchingLinks = false
                     share.shareError = "选中的文件夹中没有可导出直链的文件。"
                     return
                 }
-                var links: [URL] = []
-                for file in files {
-                    let source = try await downloadClient.source(share: reference, directory: file.directoryID,
-                                                                fileID: file.entry.id)
-                    links.append(try await downloadClient.directLink(source: source))
-                }
+                let items = try await resolveDirectLinks(files, source: .share(reference),
+                                                         client: downloadClient, account: account)
                 guard !Task.isCancelled, share.shareRequestID == requestID,
                       cloudAccounts.revision == accountRevision else { return }
-                let text = links.map(\.absoluteString).joined(separator: "\n")
-                NSPasteboard.general.clearContents()
-                guard NSPasteboard.general.setString(text, forType: .string) else {
-                    throw CloudError.requestFailed("无法写入系统剪贴板。")
-                }
                 share.shareLoading = false
-                share.shareNotice = "已复制 \(links.count) 条直链。"
+                share.fetchingLinks = false
+                sidebar.directLinks = DirectLinkResult(items: items, provider: reference.cloud,
+                                                      origin: .share(accountID: account.id, reference: reference))
             } catch {
                 guard !Task.isCancelled, share.shareRequestID == requestID,
                       cloudAccounts.revision == accountRevision else { return }
                 share.shareLoading = false
+                share.fetchingLinks = false
                 share.shareError = "无法获取直链：\(error.localizedDescription)"
             }
         }
@@ -1774,6 +1967,7 @@ struct ContentView: View {
         share.shareRequest?.cancel()
         share.shareRequest = nil
         share.shareLoading = false
+        share.fetchingLinks = false
     }
 
     private func parseShare(saved: CloudSavedShare? = nil) {
@@ -2257,14 +2451,12 @@ struct ContentView: View {
                         Toggle("下载完成后全量校验", isOn: Binding(
                             get: { manager.downloadStorageSettings.strictVerify },
                             set: { value in
-                                guard !value else { return }
                                 var settings = manager.downloadStorageSettings
                                 settings.strictVerify = value
                                 manager.setDownloadStorageSettings(settings)
                             }))
-                            .disabled(!manager.downloadStorageSettings.strictVerify)
                             .toggleStyle(.checkbox)
-                        Text("尚未接入可信来源哈希，暂不可用；如旧设置已开启，请关闭后继续下载。")
+                        Text("使用可信来源哈希校验整个文件；来源哈希缺失或不可靠时会降级，并提示未完成哈希校验。")
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -3071,7 +3263,8 @@ struct DownloadRow: View {
                     Text(ByteCountFormatter.string(fromByteCount: speed, countStyle: .file) + "/s")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Text(item.status.label).font(.caption.weight(.medium))
+                Text(item.status == .finishing && item.verificationPending == true ? "正在校验" : item.status.label)
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(statusColor)
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(statusColor.opacity(0.1), in: Capsule())
@@ -3127,7 +3320,12 @@ struct DownloadRow: View {
                             confirmTaskRemoval([item.id], manager: manager)
                         }
                     }
-                case .pausing, .cancelling, .finishing:
+                case .finishing:
+                    if item.verificationPending == true {
+                        Button("暂停") { manager.pause(item.id) }
+                        Button("取消") { manager.cancel(item.id) }
+                    }
+                case .pausing, .cancelling:
                     EmptyView()
                 }
                 if item.cloudShare?.phase == .transferRequested && item.status != .downloading

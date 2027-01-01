@@ -108,7 +108,9 @@ private final class XunleiMockProtocol: URLProtocol {
                 } else if parameters["parent_id"] == "folder", mode != "nonempty" {
                     result = ["files": []]
                 } else {
-                    result = ["files": [["id": "own", "name": "own", "kind": "drive#file", "size": "8"]]]
+                    result = ["files": [["id": "own", "name": "own", "kind": "drive#file", "size": "8",
+                                        "hash": mode == "md5" ? "9a0364b9e99bb480dd25e1f0284c8555"
+                                            : "040f06fd774092478d450774f5ba30c5da78acc8"]]]
                 }
             case "/drive/v1/share/restore", "/drive/v1/files:batchDelete":
                 var body = request.httpBody ?? Data()
@@ -283,7 +285,9 @@ struct XunleiProviderTests {
         let client = try client()
         try await client.verify()
         #expect(try await client.capacity().used == 3)
-        #expect(try await client.listDrive(directory: "0").first?.id == "own")
+        let own = try await client.listDrive(directory: "0")
+        #expect(own.first?.id == "own")
+        #expect(own.first?.contentHashes.isEmpty == true)
         let share = try reference()
         let token = try await client.token(for: share)
         #expect(try await client.list(share: share, token: token, directory: "0").first?.id == "source")
@@ -295,6 +299,14 @@ struct XunleiProviderTests {
         #expect(try await client.storedLink(fileID: "copy").host == "cdn.example.test")
         try await client.deleteCopy(fileID: "copy", sourceID: "source", directoryID: folder)
         #expect(XunleiMockProtocol.count("/drive/v1/files:batchDelete") == 1)
+    }
+
+    @Test
+    func recognizesOnlyMD5InXunleiHashField() async throws {
+        let client = try client("md5")
+        let files = try await client.listDrive(directory: "0")
+        #expect(files.first?.contentHashes == [ContentHash.parse(
+            "9a0364b9e99bb480dd25e1f0284c8555", algorithm: .md5)].compactMap { $0 })
     }
 
     @Test

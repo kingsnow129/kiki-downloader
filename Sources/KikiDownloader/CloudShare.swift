@@ -90,10 +90,34 @@ struct CloudFileEntry: Decodable, Identifiable {
     let size: Int64?
     let isDirectory: Bool
     let token: String?
+    var contentHashes: [ContentHash] = []
 
     enum CodingKeys: String, CodingKey {
         case id = "fid", name = "file_name", size
         case isDirectory = "dir", token = "share_fid_token"
+        case md5, sha1, sha256
+    }
+
+    init(id: String, name: String, size: Int64?, isDirectory: Bool, token: String?) {
+        self.id = id
+        self.name = name
+        self.size = size
+        self.isDirectory = isDirectory
+        self.token = token
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        size = try values.decodeIfPresent(Int64.self, forKey: .size)
+        isDirectory = try values.decode(Bool.self, forKey: .isDirectory)
+        token = try values.decodeIfPresent(String.self, forKey: .token)
+        contentHashes = try [
+            ContentHash.parse(values.decodeIfPresent(String.self, forKey: .sha256), algorithm: .sha256),
+            ContentHash.parse(values.decodeIfPresent(String.self, forKey: .sha1), algorithm: .sha1),
+            ContentHash.parse(values.decodeIfPresent(String.self, forKey: .md5), algorithm: .md5)
+        ].compactMap { $0 }
     }
 }
 
@@ -148,6 +172,7 @@ protocol CloudDownloadService {
     func storedLink(fileID: String, directoryID: String?) async throws -> URL
     func alternateStoredLink(fileID: String, directoryID: String?) async throws -> URL
     func downloadCookie(for url: URL) async throws -> CloudScopedDownloadCookie?
+    func downloadHashes(for url: URL) async -> [ContentHash]
     func refreshedAccount(for downloadURL: URL) async throws -> CloudAccount
     func deleteCopy(fileID: String) async throws
     func deleteCopy(fileID: String, sourceID: String, directoryID: String?) async throws
@@ -155,6 +180,8 @@ protocol CloudDownloadService {
 }
 
 extension CloudDownloadService {
+    func downloadHashes(for url: URL) async -> [ContentHash] { [] }
+
     func sharedTemporaryDirectory(name: String) async throws -> String {
         try await createTemporaryDirectory(name: name)
     }

@@ -54,6 +54,33 @@ private final class QueuedDownloadMockProtocol: URLProtocol {
     }
 }
 
+private final class IntegritySampleMockProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "sample.example.test" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, url.lastPathComponent != "slow",
+              let value = request.value(forHTTPHeaderField: "Range"), value.hasPrefix("bytes="),
+              request.value(forHTTPHeaderField: "If-Range") == "\"v1\"",
+              request.value(forHTTPHeaderField: "Cookie") == nil else { return }
+        let parts = value.dropFirst(6).split(separator: "-")
+        guard parts.count == 2, let start = Int(parts[0]), let end = Int(parts[1]),
+              start >= 0, end >= start, end < 7 else { return }
+        var bytes = Array("content".utf8)
+        if url.lastPathComponent == "mismatch" { bytes[0] = 0 }
+        let data = Data(bytes[start...end])
+        let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: [
+            "Content-Length": "\(data.count)", "Content-Range": "bytes \(start)-\(end)/7",
+            "ETag": url.lastPathComponent == "changed" ? "\"v2\"" : "\"v1\""
+        ])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class RetryMockProtocol: URLProtocol {
     enum Mode { case partial, timeout, http, parallel, throttle, retryAfter, parallelThrottle, mixed }
     struct State {
@@ -313,7 +340,7 @@ struct DownloadManagerTests {
     }
 
     @Test @MainActor
-    func legacyStrictVerificationDoesNotClaimUnverifiedDownloadSucceeded() async throws {
+    func strictVerificationReportsMissingHash() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let key = UUID().uuidString
@@ -337,26 +364,178 @@ struct DownloadManagerTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         QueuedDownloadMockProtocol.finish(key)
-        let item = try await waitFor(manager, id: id) { $0.status == .paused || $0.status == .failed }
-        #expect(item.status == .paused, "\(item.error ?? "")")
-        #expect(item.error?.contains("可信来源哈希") == true)
-        #expect(item.destination == nil)
-        #expect(try Data(contentsOf: item.partialURL) == Data("content".utf8))
+        let item = try await waitFor(manager, id: id) { $0.status == .completed || $0.status == .failed }
+        #expect(item.status == .completed, "\(item.error ?? "")")
+        #expect(item.notice?.contains("未完成哈希校验") == true)
+        #expect(try Data(contentsOf: #require(item.destination)) == Data("content".utf8))
         let restored = DownloadManager(stateDirectory: root.appendingPathComponent("state"))
-        restored.directory = root
-        restored.downloadSessionConfiguration = manager.downloadSessionConfiguration
         #expect(restored.downloadStorageSettings.strictVerify)
-        var storage = restored.downloadStorageSettings
-        storage.strictVerify = false
-        restored.setDownloadStorageSettings(storage)
-        restored.resume(id)
-        for _ in 0..<300 where QueuedDownloadMockProtocol.startCount(key) < 2 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        QueuedDownloadMockProtocol.finish(key)
-        let completed = try await waitFor(restored, id: id) { $0.status == .completed || $0.status == .failed }
-        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(restored.items.first?.notice?.contains("未完成哈希校验") == true)
+    }
+
+    @Test @MainActor
+    func strictVerificationResumesAndDistinguishesHashResults() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let state = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hash = try #require(ContentHash.parse("9A0364B9E99BB480DD25E1F0284C8555", algorithm: .md5))
+        let wrong = try #require(ContentHash.parse(String(repeating: "0", count: 32), algorithm: .md5))
+        var good = DownloadItem(id: UUID(), url: URL(string: "https://example.test/good")!,
+                                directory: root, name: "good", status: .paused)
+        good.contentHashes = [hash]
+        good.verificationPending = true
+        good.cloudDrive = CloudDriveDownloadState(accountID: "account", fileID: "good", fileSize: 7, provider: .aliyun)
+        var bad = DownloadItem(id: UUID(), url: URL(string: "https://example.test/bad")!,
+                               directory: root, name: "bad", status: .paused)
+        bad.contentHashes = [wrong]
+        bad.verificationPending = true
+        bad.cloudDrive = CloudDriveDownloadState(accountID: "account", fileID: "bad", fileSize: 7, provider: .aliyun)
+        try Data("content".utf8).write(to: good.partialURL)
+        try Data("content".utf8).write(to: bad.partialURL)
+        try JSONEncoder().encode([good, bad]).write(to: state.appendingPathComponent("tasks.json"))
+        let manager = DownloadManager(stateDirectory: state)
+        manager.setDownloadStorageSettings(DownloadStorageSettings(strictVerify: true))
+        manager.resume(good.id)
+        manager.resume(bad.id)
+        let completed = try await waitFor(manager, id: good.id) { $0.status == .completed || $0.status == .failed }
+        let failed = try await waitFor(manager, id: bad.id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed)
+        #expect(completed.notice?.contains("严格校验通过") == true)
         #expect(try Data(contentsOf: #require(completed.destination)) == Data("content".utf8))
+        #expect(failed.status == .failed)
+        #expect(failed.error?.contains("与来源不一致") == true)
+        #expect(failed.destination == nil)
+        #expect(try Data(contentsOf: failed.partialURL) == Data("content".utf8))
+        let restored = DownloadManager(stateDirectory: state)
+        #expect(restored.items.first { $0.id == good.id }?.notice?.contains("严格校验通过") == true)
+        #expect(restored.items.first { $0.id == bad.id }?.status == .failed)
+    }
+
+    @Test
+    func contentHashesValidateFormatsAndAlgorithms() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("content".utf8).write(to: root)
+        let md5 = try #require(ContentHash.parse(" 9A0364B9E99BB480DD25E1F0284C8555 ", algorithm: .md5))
+        let sha1 = try #require(ContentHash.parse("040f06fd774092478d450774f5ba30c5da78acc8", algorithm: .sha1))
+        let sha256 = try #require(ContentHash.parse(
+            "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73", algorithm: .sha256))
+        #expect(try verifyContentHashes([md5], file: root))
+        #expect(try verifyContentHashes([sha1], file: root))
+        #expect(try verifyContentHashes([sha256], file: root))
+        #expect(ContentHash.parse(String(repeating: "g", count: 32), algorithm: .md5) == nil)
+        #expect(ContentHash.parse(String(repeating: "0", count: 40), algorithm: .md5) == nil)
+    }
+
+    @Test(arguments: ["matched", "mismatch", "changed"]) @MainActor
+    func strictVerificationReportsUntrustedSamples(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let state = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = URL(string: "https://sample.example.test/\(mode)")!
+        var item = DownloadItem(id: UUID(), url: url, directory: root, name: "file", status: .paused)
+        item.expected = 7
+        item.validator = "\"v1\""
+        item.validatorURL = url
+        item.contentHashes = [try #require(ContentHash.parse(String(repeating: "0", count: 32), algorithm: .md5))]
+        item.verificationPending = true
+        item.cloudDrive = CloudDriveDownloadState(accountID: "account", fileID: "file", fileSize: 7, provider: .quark)
+        try Data("content".utf8).write(to: item.partialURL)
+        try JSONEncoder().encode([item]).write(to: state.appendingPathComponent("tasks.json"))
+        let manager = DownloadManager(stateDirectory: state)
+        manager.cloudAccountLookup = { _ in CloudAccount(id: "account", name: "test", cookies: [], provider: .quark) }
+        manager.shareSessionConfiguration = {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [IntegritySampleMockProtocol.self]
+            return config
+        }
+        manager.setDownloadStorageSettings(DownloadStorageSettings(strictVerify: true))
+        manager.resume(item.id)
+        let result = try await waitFor(manager, id: item.id) { $0.status == .completed || $0.status == .failed }
+        if mode == "mismatch" {
+            #expect(result.status == .failed)
+            #expect(result.error?.contains("与来源不一致") == true)
+            #expect(FileManager.default.fileExists(atPath: item.partialURL.path))
+        } else {
+            #expect(result.status == .completed)
+            #expect(result.notice?.contains("未完成哈希校验") == true)
+            #expect(result.notice?.contains(mode == "matched" ? "抽样一致" : "抽样不可用") == true)
+        }
+    }
+
+    @Test
+    func remoteSamplesRequireMatchingVersionAndDetectDifferences() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("content".utf8).write(to: file)
+        let cookie = HTTPCookie(properties: [.name: "__pus", .value: "test",
+                                             .domain: ".quark.cn", .path: "/", .secure: "TRUE"])!
+        let jar = try CloudCookieJar(provider: .quark, saved: [CloudCookie(cookie)],
+                                     storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+        func run(_ mode: String) async throws -> IntegrityVerificationResult {
+            let url = URL(string: "https://sample.example.test/\(mode)")!
+            let configs = (0..<4).map { _ in
+                let config = URLSessionConfiguration.ephemeral
+                config.protocolClasses = [IntegritySampleMockProtocol.self]
+                return config
+            }
+            return try await sampleCloudIntegrity(file: file, url: url, finalURL: url, cookies: jar,
+                                                  validator: "\"v1\"", expected: 7, configurations: configs)
+        }
+        if case .sampleMatched(let count, let total) = try await run("matched") {
+            #expect(count == total && total == 4)
+        } else {
+            Issue.record("Expected matching remote samples")
+        }
+        if case .mismatch = try await run("mismatch") {} else {
+            Issue.record("Expected mismatched remote sample")
+        }
+        if case .sampleUnavailable = try await run("changed") {} else {
+            Issue.record("Changed validator must not be accepted")
+        }
+    }
+
+    @Test @MainActor
+    func strictVerificationCanPauseAndQuitWhileSampling() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let state = root.appendingPathComponent("state")
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = URL(string: "https://sample.example.test/slow")!
+        var item = DownloadItem(id: UUID(), url: url, directory: root, name: "file", status: .paused)
+        item.expected = 7
+        item.validator = "\"v1\""
+        item.validatorURL = url
+        item.contentHashes = [try #require(ContentHash.parse(String(repeating: "0", count: 32), algorithm: .md5))]
+        item.verificationPending = true
+        item.cloudDrive = CloudDriveDownloadState(accountID: "account", fileID: "file", fileSize: 7, provider: .quark)
+        try Data("content".utf8).write(to: item.partialURL)
+        try JSONEncoder().encode([item]).write(to: state.appendingPathComponent("tasks.json"))
+        let manager = DownloadManager(stateDirectory: state)
+        manager.cloudAccountLookup = { _ in CloudAccount(id: "account", name: "test", cookies: [], provider: .quark) }
+        manager.shareSessionConfiguration = {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [IntegritySampleMockProtocol.self]
+            return config
+        }
+        manager.setDownloadStorageSettings(DownloadStorageSettings(strictVerify: true))
+        manager.resume(item.id)
+        _ = try await waitFor(manager, id: item.id) { $0.status == .finishing }
+        manager.pause(item.id)
+        let paused = try await waitFor(manager, id: item.id) { $0.status == .paused }
+        #expect(paused.verificationPending == true)
+        manager.resume(item.id)
+        _ = try await waitFor(manager, id: item.id) { $0.status == .finishing }
+        let quitError = await withCheckedContinuation { continuation in
+            manager.pauseForTermination { error in continuation.resume(returning: error) }
+        }
+        #expect(quitError == nil)
+        let restored = DownloadManager(stateDirectory: state)
+        #expect(restored.items.first?.status == .paused)
+        #expect(restored.items.first?.verificationPending == true)
+        #expect(try Data(contentsOf: item.partialURL) == Data("content".utf8))
     }
 
     @Test @MainActor

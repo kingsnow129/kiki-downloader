@@ -118,7 +118,8 @@ private final class UCMockProtocol: URLProtocol {
             }
         } else if url.path.hasSuffix("/file/sort"), request.httpMethod == "GET" {
             body = ["code": 0, "data": ["list": [
-                ["fid": "own", "file_name": "own.txt", "size": 7, "dir": false]
+                ["fid": "own", "file_name": "own.txt", "size": 7, "dir": false,
+                 "md5": "9A0364B9E99BB480DD25E1F0284C8555"]
             ]], "metadata": ["_total": 1]]
         } else if url.path.hasSuffix("/file/download"), request.httpMethod == "POST",
                   value("sys") == "win32", value("ve") == "1.8.8",
@@ -127,7 +128,8 @@ private final class UCMockProtocol: URLProtocol {
                                              && payload["stoken"] as? String == "token+a/b==") {
             body = ["code": 0, "data": ["list": [
                 ["fid": value("entry") == "ft" ? "file" : "own",
-                 "download_url": "https://download.example.test/file"]
+                 "download_url": "https://download.example.test/file",
+                 "file_md5": "9A0364B9E99BB480DD25E1F0284C8555"]
             ]]]
         } else if url.path.hasSuffix("/share/sharepage/save"), request.httpMethod == "POST",
                   let payload = bodyObject(), payload["fid_list"] as? [String] == ["file"],
@@ -175,10 +177,17 @@ struct UCProviderTests {
         let client = try CloudProviders.service(account: account(), configuration: configuration)
         let share = try CloudShareReference(input: "https://drive.uc.cn/s/abc123", passcode: "")
         let source = try await client.source(share: share, directory: "0", fileID: "file")
-        #expect(try await client.directLink(source: source).host == "download.example.test")
+        let direct = try await client.directLink(source: source)
+        #expect(direct.host == "download.example.test")
+        #expect(await client.downloadHashes(for: direct) ==
+                [ContentHash.parse("9a0364b9e99bb480dd25e1f0284c8555", algorithm: .md5)].compactMap { $0 })
         let own = try await client.listDrive(directory: "0")
         #expect(own.map(\.id) == ["own"])
-        #expect(try await client.storedLink(fileID: "own").host == "download.example.test")
+        let directHashes = await client.downloadHashes(for: direct)
+        #expect(own.first?.contentHashes == directHashes)
+        let stored = try await client.storedLink(fileID: "own")
+        #expect(stored.host == "download.example.test")
+        #expect(await client.downloadHashes(for: stored).count == 1)
         #expect(share.cloud == .uc)
     }
 

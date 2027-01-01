@@ -103,6 +103,7 @@ final class Pan115DriveService: CloudDriveService {
     private let session: URLSession
     private let publicKey: SecKey
     private let downloadCookies = Pan115DownloadCookies()
+    private let hashStore = DownloadHashStore()
 
     static func identity(from cookies: [CloudCookie]) throws -> String {
         let uids = Set(cookies.filter {
@@ -383,6 +384,8 @@ final class Pan115DriveService: CloudDriveService {
             downloadCookie = scoped
         }
         await downloadCookies.set(downloadCookie, for: url)
+        let hashes = [ContentHash.parse(string(detail["sha1"]), algorithm: .sha1)].compactMap { $0 }
+        await hashStore.set(hashes, for: url)
         return url
     }
 
@@ -485,6 +488,7 @@ final class Pan115DriveService: CloudDriveService {
         try await storedLink(fileID: fileID, directoryID: directoryID)
     }
     func downloadCookie(for url: URL) async throws -> CloudScopedDownloadCookie? { await downloadCookies.get(url) }
+    func downloadHashes(for url: URL) async -> [ContentHash] { await hashStore.get(url) }
 
     func refreshedAccount(for downloadURL: URL) async throws -> CloudAccount {
         throw CloudError.requestFailed("115 登录已失效，请重新登录原账号。")

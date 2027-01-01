@@ -84,7 +84,8 @@ private final class TianyiMockProtocol: URLProtocol {
                 guard cookie.contains("share_shareid=1234"), value("shareId") == "shareid",
                       value("fileId") == "root" else { throw CloudError.invalidResponse }
                 result = ["fileListAO": ["count": 1, "folderList": [],
-                                          "fileList": [["id": "source", "name": "a+b.txt", "size": "7"]]]]
+                                          "fileList": [["id": "source", "name": "a+b.txt", "size": "7",
+                                                        "md5": "9A0364B9E99BB480DD25E1F0284C8555"]]]]
             case "/api/open/file/listFiles.action":
                 guard cookie.contains("COOKIE_LOGIN_USER=") else { throw CloudError.invalidResponse }
                 if mode == "verify-rotation", !cookie.contains("COOKIE_LOGIN_USER=rotated") {
@@ -272,6 +273,10 @@ struct TianyiProviderTests {
         let name = "Kiki-\(UUID().uuidString)"
         let service = try TianyiDriveService(account: original, configuration: configuration(folder: name))
         let share = try share()
+        let token = try await service.token(for: share)
+        let entries = try await service.list(share: share, token: token, directory: "0")
+        #expect(entries.first?.contentHashes == [ContentHash.parse(
+            "9a0364b9e99bb480dd25e1f0284c8555", algorithm: .md5)].compactMap { $0 })
         let source = try await service.source(share: share, directory: "0", fileID: "source")
         #expect(source.fileName == "a+b.txt" && source.fileSize == 7)
         let directory = try await service.createTemporaryDirectory(name: name)
