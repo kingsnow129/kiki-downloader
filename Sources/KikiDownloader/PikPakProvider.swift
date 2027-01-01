@@ -56,9 +56,24 @@ private actor PikPakShareTokens {
     func get(_ id: String) -> String? { tokens[id] }
 }
 
+private actor PikPakCredentials {
+    private var value: PikPakCredential?
+    init(_ value: PikPakCredential?) { self.value = value }
+    func current() -> PikPakCredential? { value }
+    func update(_ credential: PikPakCredential, replacing expected: PikPakCredential) -> PikPakCredential? {
+        if value == expected { value = credential }
+        return value
+    }
+}
+
+private struct PikPakAuthenticationError: LocalizedError {
+    var errorDescription: String? { "PikPak 登录信息已失效，请重新登录原账号。" }
+}
+
 final class PikPakDriveService: CloudDriveService {
     static let webClientID = "YUMx5nI8ZU8Ap8pm"
-    private let credential: PikPakCredential?
+    private let credentials: PikPakCredentials
+    private let accountID: String?
     private let deviceID: String
     private let session: URLSession
     private let shareTokens = PikPakShareTokens()
@@ -69,7 +84,8 @@ final class PikPakDriveService: CloudDriveService {
               !credential.deviceID.isEmpty else {
             throw CloudError.requestFailed("PikPak 凭证不可用，请重新登录原账号。")
         }
-        self.credential = credential
+        credentials = PikPakCredentials(credential)
+        accountID = account.id
         deviceID = credential.deviceID
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
@@ -78,7 +94,8 @@ final class PikPakDriveService: CloudDriveService {
     }
 
     init(guest configuration: URLSessionConfiguration = .ephemeral) {
-        credential = nil
+        credentials = PikPakCredentials(nil)
+        accountID = nil
         deviceID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
@@ -89,7 +106,38 @@ final class PikPakDriveService: CloudDriveService {
     deinit { session.invalidateAndCancel() }
 
     private func request(host: String = "api-drive.mypikpak.com", path: String, query: [String: String] = [:],
-                         body: [String: Any]? = nil, guest: Bool = false) async throws -> [String: Any] {
+                         body: [String: Any]? = nil, guest: Bool = false,
+                         allowRenewal: Bool = true) async throws -> [String: Any] {
+        let credential = await credentials.current()
+        do {
+            return try await performRequest(host: host, path: path, query: query, body: body,
+                                            guest: guest, credential: credential)
+        } catch is PikPakAuthenticationError {
+            guard allowRenewal, body == nil, let credential, let accountID else {
+                throw CloudError.requestFailed("PikPak 登录信息已失效，请重新登录原账号。")
+            }
+            let account: CloudAccount
+            do {
+                account = try await PikPakRenewal.renewCurrent(accountID: accountID, expected: credential)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw CloudError.requestFailed("PikPak 自动续期失败：\(error.localizedDescription)")
+            }
+            guard account.id == accountID, account.cloud == .pikpak,
+                  let renewed = account.pikPakCredential, renewed.userID == credential.userID,
+                  renewed.deviceID == credential.deviceID, renewed.refreshPending != true,
+                  let current = await credentials.update(renewed, replacing: credential) else {
+                throw CloudError.requestFailed("PikPak 账号或设备已变更，请重新登录原账号。")
+            }
+            return try await performRequest(host: host, path: path, query: query, body: body,
+                                            guest: guest, credential: current)
+        }
+    }
+
+    private func performRequest(host: String, path: String, query: [String: String],
+                                body: [String: Any]?, guest: Bool,
+                                credential: PikPakCredential?) async throws -> [String: Any] {
         guard host == "api-drive.mypikpak.com" || host == "user.mypikpak.com",
               guest || credential != nil else {
             throw CloudError.requestFailed("请先登录 PikPak 账号。")
@@ -126,11 +174,11 @@ final class PikPakDriveService: CloudDriveService {
         if http.statusCode == 429 { throw RateLimitError.from(http) }
         let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         let error = result?["error"] as? String ?? ""
-        if http.statusCode == 401 || error == "unauthenticated" || error == "invalid_grant" {
-            throw CloudError.requestFailed("PikPak 登录信息已失效，请重新登录原账号。")
-        }
         if error.contains("captcha") {
             throw CloudError.requestFailed("PikPak 要求安全验证，请在网页完成验证后重新登录原账号。")
+        }
+        if http.statusCode == 401 || error == "unauthenticated" || error == "invalid_grant" {
+            throw PikPakAuthenticationError()
         }
         guard (200..<300).contains(http.statusCode) else { throw CloudServiceError.http(http.statusCode, nil) }
         guard let result, error.isEmpty else { throw CloudError.invalidResponse }
@@ -138,8 +186,8 @@ final class PikPakDriveService: CloudDriveService {
     }
 
     func verify() async throws {
-        guard let credential else { throw CloudError.invalidResponse }
-        let result = try await request(host: "user.mypikpak.com", path: "/v1/user/me")
+        guard let credential = await credentials.current() else { throw CloudError.invalidResponse }
+        let result = try await request(host: "user.mypikpak.com", path: "/v1/user/me", allowRenewal: false)
         guard (result["sub"] as? String ?? result["user_id"] as? String) == credential.userID else {
             throw CloudError.requestFailed("无法确认 PikPak 登录账号，请重新登录。")
         }

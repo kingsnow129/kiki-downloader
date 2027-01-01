@@ -276,8 +276,13 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
             if (owner && owner !== client) { mismatch = true; return; }
             const token = [node.access_token, node.accessToken]
               .find(value => typeof value === 'string' && value.trim());
-            if (token) matches.push({userID: bound, accessToken: token.trim(),
-                                     deviceID: node.device_id || node.deviceId || ''});
+            if (token) {
+              const refresh = [node.refresh_token, node.refreshToken]
+                .find(value => typeof value === 'string' && value.trim());
+              matches.push({userID: bound, accessToken: token.trim(),
+                            refreshToken: refresh ? refresh.trim() : '',
+                            deviceID: node.device_id || node.deviceId || ''});
+            }
             for (const key of ['credentials', 'data', 'auth', 'value', 'token']) {
               if (node[key] && node[key] !== token) collect(node[key], bound, depth + 1);
             }
@@ -302,7 +307,7 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
             }
           } catch { return {reason: 'verification'}; }
           return {userID: match.userID, accessToken: match.accessToken,
-                  deviceID: device, captchaToken: captcha, reason: ''};
+                  refreshToken: match.refreshToken, deviceID: device, captchaToken: captcha, reason: ''};
         })()
         """
         guard let values = try await webView.evaluateJavaScript(script) as? [String: String] else {
@@ -323,7 +328,8 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
         guard let userID = values["userID"], !userID.isEmpty,
               let accessToken = values["accessToken"], !accessToken.isEmpty,
               let deviceID = values["deviceID"], !deviceID.isEmpty,
-              [userID, accessToken, deviceID, values["captchaToken"] ?? ""].allSatisfy({ value in
+              [userID, accessToken, deviceID, values["captchaToken"] ?? "",
+               values["refreshToken"] ?? ""].allSatisfy({ value in
                   value.unicodeScalars.allSatisfy {
                       !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0)
                   }
@@ -331,7 +337,8 @@ final class CloudWebLoginModel: NSObject, ObservableObject, WKNavigationDelegate
             throw CloudError.requestFailed("无法确认 PikPak 账号身份，请重新登录。")
         }
         return PikPakCredential(userID: userID, accessToken: accessToken, deviceID: deviceID,
-                                captchaToken: values["captchaToken"].flatMap { $0.isEmpty ? nil : $0 })
+                                captchaToken: values["captchaToken"].flatMap { $0.isEmpty ? nil : $0 },
+                                refreshToken: values["refreshToken"].flatMap { $0.isEmpty ? nil : $0 })
     }
 
     func readXunleiCredential() async throws -> XunleiCredential {

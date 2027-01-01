@@ -70,6 +70,8 @@ struct PikPakCredential: Codable, Equatable {
     let accessToken: String
     let deviceID: String
     let captchaToken: String?
+    var refreshToken: String? = nil
+    var refreshPending: Bool? = nil
 }
 
 struct CloudAccount: Codable, Identifiable {
@@ -285,11 +287,45 @@ final class CloudAccounts: ObservableObject {
               previous.refreshPending != true else {
             throw CloudError.requestFailed("迅雷账号或刷新状态已变更，未发送续期请求。")
         }
+
         var pending = previous
         pending.refreshPending = true
         pending.webSessionStale = true
         var updated = accounts
         updated[index].xunleiCredential = pending
+        try save(updated, selectedID: selectedID, selectedByProvider: selectedByProvider, changeRevision: false)
+        return updated[index]
+    }
+
+    func beginPikPakRefresh(accountID: String, expected: PikPakCredential) throws -> CloudAccount {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID && $0.cloud == .pikpak }),
+              let previous = accounts[index].pikPakCredential, previous == expected,
+              previous.refreshToken?.isEmpty == false, previous.refreshPending != true else {
+            throw CloudError.requestFailed("PikPak 账号或续期状态已变更，未发送续期请求。")
+        }
+        var pending = previous
+        pending.refreshPending = true
+        var updated = accounts
+        updated[index].pikPakCredential = pending
+        try save(updated, selectedID: selectedID, selectedByProvider: selectedByProvider, changeRevision: false)
+        return updated[index]
+    }
+
+    func finishPikPakRefresh(accountID: String, expected: PikPakCredential,
+                             accessToken: String, refreshToken: String?) throws -> CloudAccount {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID && $0.cloud == .pikpak }),
+              let previous = accounts[index].pikPakCredential, previous.userID == expected.userID else {
+            throw CloudError.requestFailed("PikPak 原账号不可用，未保存续期结果。")
+        }
+        if previous != expected { return accounts[index] }
+        guard previous.refreshPending == true, !accessToken.isEmpty else {
+            throw CloudError.requestFailed("PikPak 续期结果不完整，未保存新登录信息。")
+        }
+        let fresh = PikPakCredential(userID: previous.userID, accessToken: accessToken,
+                                     deviceID: previous.deviceID, captchaToken: previous.captchaToken,
+                                     refreshToken: refreshToken)
+        var updated = accounts
+        updated[index].pikPakCredential = fresh
         try save(updated, selectedID: selectedID, selectedByProvider: selectedByProvider, changeRevision: false)
         return updated[index]
     }

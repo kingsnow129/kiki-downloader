@@ -176,6 +176,8 @@ private final class PikPakMockProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+@Suite(.serialized)
+struct PikPakTests {
 @Suite
 struct PikPakProviderTests {
     private func configuration(_ mode: String = "", folderName: String = "") -> URLSessionConfiguration {
@@ -352,18 +354,308 @@ struct PikPakProviderTests {
         await #expect(throws: (any Error).self) { try await model.readPikPakCredential() }
         _ = try await model.webView.evaluateJavaScript("""
             localStorage.setItem('credentials_YUMx5nI8ZU8Ap8pm@user',
-              JSON.stringify({sub:'user', access_token:'token'}));
+              JSON.stringify({sub:'user', access_token:'token', refresh_token:'refresh'}));
             localStorage.setItem('captcha_YUMx5nI8ZU8Ap8pm', JSON.stringify({token:'captcha'}));
             """)
         let credential = try await model.readPikPakCredential()
         #expect(credential.userID == "user")
         #expect(credential.deviceID == "device")
         #expect(credential.captchaToken == "captcha")
+        #expect(credential.refreshToken == "refresh")
         _ = try await model.webView.evaluateJavaScript("""
             localStorage.removeItem('deviceid');
             localStorage.setItem('credentials_YUMx5nI8ZU8Ap8pm@user',
               JSON.stringify({credentials:{sub:'user', access_token:'token', device_id:'bound-device'}}));
             """)
-        #expect(try await model.readPikPakCredential().deviceID == "bound-device")
+        let legacy = try await model.readPikPakCredential()
+        #expect(legacy.deviceID == "bound-device")
+        #expect(legacy.refreshToken == nil)
     }
+}
+
+private final class PikPakAccountMemoryStorage: CloudAccountStorage {
+    var data: Data?
+    var failWrite = false
+    func read() throws -> Data? { data }
+    func write(_ data: Data) throws {
+        if failWrite { throw CloudError.requestFailed("模拟保存失败") }
+        self.data = data
+    }
+}
+
+private final class PikPakRenewalMockProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var counts: [String: Int] = [:]
+
+    static func count(_ id: String, _ path: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return counts[id + path, default: 0]
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let id = request.value(forHTTPHeaderField: "X-Test-ID") else { return }
+        let mode = request.value(forHTTPHeaderField: "X-Test-Mode") ?? ""
+        Self.lock.lock()
+        Self.counts[id + url.path, default: 0] += 1
+        Self.lock.unlock()
+        let auth = request.value(forHTTPHeaderField: "Authorization")
+        let status: Int
+        let body: [String: Any]
+        if url.host == "user.mypikpak.com", url.path == "/v1/auth/token" {
+            var data = request.httpBody ?? Data()
+            if data.isEmpty, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count <= 0 { break }
+                    data.append(contentsOf: buffer.prefix(count))
+                }
+            }
+            guard request.httpMethod == "POST", request.value(forHTTPHeaderField: "Cookie") == nil,
+                  request.value(forHTTPHeaderField: "X-Client-Id") == PikPakDriveService.webClientID,
+                  request.value(forHTTPHeaderField: "X-Device-Id") == "device",
+                  let sent = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                  sent["grant_type"] == "refresh_token", sent["refresh_token"] == "old-refresh",
+                  sent["client_id"] == PikPakDriveService.webClientID else {
+                client?.urlProtocol(self, didFailWithError: CloudError.invalidResponse)
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+            status = mode == "refresh-error" ? 503 : 200
+            var result: [String: Any] = ["access_token": "fresh-access"]
+            if mode != "no-refresh" { result["refresh_token"] = "new-refresh" }
+            if mode != "no-identity" { result["sub"] = mode == "wrong-identity" ? "other" : "user" }
+            body = mode == "refresh-error" ? ["error": "failed"] : result
+        } else if url.host == "user.mypikpak.com", url.path == "/v1/user/me" {
+            guard auth == "Bearer fresh-access" else {
+                client?.urlProtocol(self, didFailWithError: CloudError.invalidResponse)
+                return
+            }
+            status = 200
+            body = ["sub": "user"]
+        } else if url.host == "api-drive.mypikpak.com", url.path == "/drive/v1/about" {
+            status = auth == "Bearer fresh-access" ? 200 : 401
+            body = status == 200 ? ["quota": ["usage": "7", "limit": "100"]]
+                : ["error": mode == "captcha" ? "captcha_required" : "unauthenticated"]
+        } else if url.host == "api-drive.mypikpak.com", url.path == "/drive/v1/files",
+                  request.httpMethod == "POST" {
+            status = 401
+            body = ["error": "unauthenticated"]
+        } else {
+            client?.urlProtocol(self, didFailWithError: CloudError.invalidResponse)
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: body))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite(.serialized)
+struct PikPakRenewalTests {
+    private func configuration(id: String, mode: String = "") -> URLSessionConfiguration {
+        let value = URLSessionConfiguration.ephemeral
+        value.protocolClasses = [PikPakRenewalMockProtocol.self]
+        value.httpAdditionalHeaders = ["X-Test-ID": id, "X-Test-Mode": mode]
+        return value
+    }
+
+    private func account(id: String = "pikpak:test", user: String = "user") -> CloudAccount {
+        CloudAccount(id: id, name: "test", cookies: [], provider: .pikpak,
+                     pikPakCredential: PikPakCredential(userID: user, accessToken: "old-access",
+                                                        deviceID: "device", captchaToken: "captcha",
+                                                        refreshToken: "old-refresh"))
+    }
+
+    @Test @MainActor
+    func concurrentReadsRefreshOnceAndPersistOnlyTheirAccount() async throws {
+        let storage = PikPakAccountMemoryStorage()
+        let accounts = CloudAccounts(storage: storage)
+        let original = account()
+        let other = account(id: "pikpak:other", user: "other")
+        try accounts.add(original)
+        try accounts.add(other)
+        let id = UUID().uuidString
+        let config = configuration(id: id)
+        let previous = PikPakRenewal.shared
+        defer { PikPakRenewal.shared = previous }
+        PikPakRenewal.shared = PikPakRenewal(accounts: accounts, refresh: {
+            try await PikPakRefreshClient(configuration: self.configuration(id: id)).refresh($0)
+        })
+        let first = try PikPakDriveService(account: original, configuration: config)
+        let second = try PikPakDriveService(account: original, configuration: configuration(id: id))
+        async let left = first.capacity()
+        async let right = second.capacity()
+        let results = try await [left, right]
+        #expect(results.allSatisfy { $0.used == 7 })
+        #expect(PikPakRenewalMockProtocol.count(id, "/v1/auth/token") == 1)
+        let restored = CloudAccounts(storage: storage)
+        let saved = try #require(restored.accounts.first { $0.id == original.id }?.pikPakCredential)
+        #expect(saved.accessToken == "fresh-access" && saved.refreshToken == "new-refresh")
+        #expect(saved.refreshPending != true)
+        #expect(restored.accounts.first { $0.id == other.id }?.pikPakCredential == other.pikPakCredential)
+    }
+
+    @Test @MainActor
+    func writeRequestsAreNotRetriedOrRefreshed() async throws {
+        let accounts = CloudAccounts(storage: PikPakAccountMemoryStorage())
+        let original = account()
+        try accounts.add(original)
+        let id = UUID().uuidString
+        let previous = PikPakRenewal.shared
+        defer { PikPakRenewal.shared = previous }
+        PikPakRenewal.shared = PikPakRenewal(accounts: accounts, refresh: {
+            try await PikPakRefreshClient(configuration: self.configuration(id: id)).refresh($0)
+        })
+        let service = try PikPakDriveService(account: original, configuration: configuration(id: id))
+        await #expect(throws: (any Error).self) {
+            try await service.createTemporaryDirectory(name: "Kiki-\(UUID().uuidString)")
+        }
+        #expect(PikPakRenewalMockProtocol.count(id, "/drive/v1/files") == 1)
+        #expect(PikPakRenewalMockProtocol.count(id, "/v1/auth/token") == 0)
+    }
+
+    @Test(arguments: ["refresh-error", "wrong-identity"]) @MainActor
+    func uncertainOrMismatchedRefreshDoesNotReuseToken(mode: String) async throws {
+        let storage = PikPakAccountMemoryStorage()
+        let accounts = CloudAccounts(storage: storage)
+        let original = account()
+        try accounts.add(original)
+        let id = UUID().uuidString
+        let previous = PikPakRenewal.shared
+        defer { PikPakRenewal.shared = previous }
+        PikPakRenewal.shared = PikPakRenewal(accounts: accounts, refresh: {
+            try await PikPakRefreshClient(configuration: self.configuration(id: id, mode: mode)).refresh($0)
+        })
+        let service = try PikPakDriveService(account: original, configuration: configuration(id: id))
+        await #expect(throws: (any Error).self) { try await service.capacity() }
+        await #expect(throws: (any Error).self) { try await service.capacity() }
+        #expect(PikPakRenewalMockProtocol.count(id, "/v1/auth/token") == 1)
+        let saved = try #require(CloudAccounts(storage: storage).accounts.first?.pikPakCredential)
+        #expect(saved.refreshPending == true)
+        #expect(saved.accessToken == "old-access" && saved.refreshToken == "old-refresh")
+    }
+
+    @Test @MainActor
+    func failedPendingSaveDoesNotSendRefreshRequest() async throws {
+        let storage = PikPakAccountMemoryStorage()
+        let accounts = CloudAccounts(storage: storage)
+        let original = account()
+        try accounts.add(original)
+        storage.failWrite = true
+        var refreshCalls = 0
+        let renewal = PikPakRenewal(accounts: accounts, refresh: { _ in
+            refreshCalls += 1
+            throw CloudError.invalidResponse
+        })
+        await #expect(throws: (any Error).self) {
+            try await renewal.renew(accountID: original.id, expected: #require(original.pikPakCredential))
+        }
+        #expect(refreshCalls == 0)
+        #expect(accounts.accounts.first?.pikPakCredential?.refreshPending != true)
+    }
+
+    @Test(arguments: ["no-identity", "no-refresh"]) @MainActor
+    func refreshVerifiesMissingIdentityAndRetainsUnrotatedToken(mode: String) async throws {
+        let id = UUID().uuidString
+        let credential = try #require(account().pikPakCredential)
+        let result = try await PikPakRefreshClient(configuration: configuration(id: id, mode: mode))
+            .refresh(credential)
+        #expect(result.accessToken == "fresh-access")
+        #expect(result.refreshToken == (mode == "no-refresh" ? "old-refresh" : "new-refresh"))
+        #expect(PikPakRenewalMockProtocol.count(id, "/v1/user/me") == (mode == "no-identity" ? 1 : 0))
+    }
+
+    @Test @MainActor
+    func captchaDoesNotTriggerRefresh() async throws {
+        let storage = PikPakAccountMemoryStorage()
+        let accounts = CloudAccounts(storage: storage)
+        let original = account()
+        try accounts.add(original)
+        let id = UUID().uuidString
+        let previous = PikPakRenewal.shared
+        defer { PikPakRenewal.shared = previous }
+        PikPakRenewal.shared = PikPakRenewal(accounts: accounts, refresh: {
+            try await PikPakRefreshClient(configuration: self.configuration(id: id)).refresh($0)
+        })
+        let service = try PikPakDriveService(account: original, configuration: configuration(id: id, mode: "captcha"))
+        do {
+            _ = try await service.capacity()
+            Issue.record("Captcha error was not reported")
+        } catch {
+            #expect(error.localizedDescription.contains("安全验证"))
+        }
+        #expect(PikPakRenewalMockProtocol.count(id, "/v1/auth/token") == 0)
+    }
+
+    @Test @MainActor
+    func reloginDuringRefreshIsNotOverwritten() async throws {
+        let accounts = CloudAccounts(storage: PikPakAccountMemoryStorage())
+        let original = account()
+        try accounts.add(original)
+        var continuation: CheckedContinuation<Void, Never>?
+        let renewal = PikPakRenewal(accounts: accounts, refresh: { _ in
+            await withCheckedContinuation { continuation = $0 }
+            return PikPakRefreshResult(accessToken: "rotated-access", refreshToken: "rotated-refresh")
+        })
+        let credential = try #require(original.pikPakCredential)
+        let task = Task { try await renewal.renew(accountID: original.id, expected: credential) }
+        while continuation == nil { await Task.yield() }
+        var relogged = original
+        relogged.pikPakCredential = PikPakCredential(userID: "user", accessToken: "login-access",
+                                                      deviceID: "device", captchaToken: nil,
+                                                      refreshToken: "login-refresh")
+        try accounts.add(relogged)
+        continuation?.resume()
+        let result = try await task.value
+        #expect(result.pikPakCredential == relogged.pikPakCredential)
+        #expect(accounts.accounts.first?.pikPakCredential == relogged.pikPakCredential)
+    }
+
+    @Test @MainActor
+    func failedRotatedTokenSaveLeavesPersistentPendingState() async throws {
+        let storage = PikPakAccountMemoryStorage()
+        let accounts = CloudAccounts(storage: storage)
+        let original = account()
+        try accounts.add(original)
+        let credential = try #require(original.pikPakCredential)
+        let renewal = PikPakRenewal(accounts: accounts, refresh: { _ in
+            storage.failWrite = true
+            return PikPakRefreshResult(accessToken: "rotated-access", refreshToken: "rotated-refresh")
+        })
+        await #expect(throws: (any Error).self) {
+            try await renewal.renew(accountID: original.id, expected: credential)
+        }
+        let saved = try #require(CloudAccounts(storage: storage).accounts.first?.pikPakCredential)
+        #expect(saved.refreshPending == true)
+        #expect(saved.refreshToken == "old-refresh")
+    }
+
+    @Test @MainActor
+    func legacyCredentialRequiresRelogin() async throws {
+        let data = Data(#"{"userID":"user","accessToken":"old-access","deviceID":"device"}"#.utf8)
+        let credential = try JSONDecoder().decode(PikPakCredential.self, from: data)
+        #expect(credential.refreshToken == nil && credential.refreshPending == nil)
+        let accounts = CloudAccounts(storage: PikPakAccountMemoryStorage())
+        var old = account()
+        old.pikPakCredential = credential
+        try accounts.add(old)
+        let renewal = PikPakRenewal(accounts: accounts)
+        do {
+            _ = try await renewal.renew(accountID: old.id, expected: credential)
+            Issue.record("Missing refresh token was not reported")
+        } catch {
+            #expect(error.localizedDescription.contains("重新登录"))
+        }
+    }
+}
 }

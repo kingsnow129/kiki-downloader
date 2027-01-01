@@ -41,6 +41,9 @@ struct MainWindow: View {
                     CloudWebSessions.cleanupPending(accounts: cloudAccounts, provider: .xunlei)
                     CloudWebSessions.cleanupPending(accounts: cloudAccounts, provider: .baidu)
                 }
+                if PikPakRenewal.shared == nil {
+                    PikPakRenewal.shared = PikPakRenewal(accounts: cloudAccounts)
+                }
                 if TianyiSessionStore.shared == nil {
                     TianyiSessionStore.shared = TianyiSessionStore(accounts: cloudAccounts)
                 }

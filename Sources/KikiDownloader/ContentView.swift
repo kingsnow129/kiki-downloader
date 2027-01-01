@@ -2627,7 +2627,7 @@ struct ContentView: View {
         case .xunlei: return "短信或内嵌登录"
         case .baidu: return "网页登录"
         case .mobile: return "内嵌登录"
-        case .pikpak: return "账号密码或内嵌登录"
+        case .pikpak: return "网页登录"
         case .tianyi: return "内嵌登录"
         case .pan115: return "网页登录，Cookie 自动保存"
         }
