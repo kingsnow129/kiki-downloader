@@ -65,6 +65,70 @@ private final class ShareAssetProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private final class LinkPoolProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var requests: [(URL, String, String?)] = []
+    static let total = 200 * 1024 * 1024
+    private let lock = NSLock()
+    private var stopped = false
+
+    static func recorded(for marker: String) -> [(URL, String, String?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests.filter { $0.0.path.contains(marker) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.path.hasPrefix("/pool-") == true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let range = request.value(forHTTPHeaderField: "Range") else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        Self.lock.lock()
+        Self.requests.append((url, range, request.value(forHTTPHeaderField: "Cookie")))
+        Self.lock.unlock()
+        let parts = range.dropFirst(6).split(separator: "-")
+        guard parts.count == 2, let start = Int(parts[0]), let end = Int(parts[1]),
+              start >= 0, end >= start, end < Self.total else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let candidate = url.query != "link=1"
+        let canonicalPath = url.path.contains("-scoped") ? String(url.path.dropLast(2)) : url.path
+        let canonical = URL(string: "https://assets.example.test\(canonicalPath)"
+                            + (url.path.contains("-different") && candidate ? "?different" : ""))!
+        let validator = url.path.contains("-version") && candidate ? "\"v2\"" : "\"v1\""
+        let status = url.path.contains("-limited") && candidate ? 429 : 206
+        let response = HTTPURLResponse(url: canonical, statusCode: status, httpVersion: nil, headerFields: [
+            "Content-Length": "\(end - start + 1)",
+            "Content-Range": "bytes \(start)-\(end)/\(Self.total)",
+            "ETag": validator
+        ])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if status == 206, range != "bytes=0-0", url.path.contains("-switch") {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [self] in
+                lock.lock()
+                let active = !stopped
+                lock.unlock()
+                if active {
+                    client?.urlProtocol(self, didLoad: Data(repeating: 0x5a, count: min(3 * 1024 * 1024, end - start + 1)))
+                }
+            }
+        } else if status == 206 {
+            client?.urlProtocol(self, didLoad: Data(repeating: 0x5a, count: min(16_384, end - start + 1)))
+        }
+        if range == "bytes=0-0" { client?.urlProtocolDidFinishLoading(self) }
+    }
+
+    override func stopLoading() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+}
+
 private final class PlaybackCloudProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var ranges: [String] = []
@@ -211,6 +275,7 @@ private actor FakeShareService: CloudDownloadService {
     var returnedCopyID = "copied-file"
     var assetHost = "assets.example.test"
     var playbackPath: String?
+    var poolPath: String?
     var sourceFileID: String?
     var sourceCalls = 0
     var directCalls = 0
@@ -232,6 +297,13 @@ private actor FakeShareService: CloudDownloadService {
     private var beginWaiter: CheckedContinuation<Void, Never>?
 
     func usePlaybackPath(_ path: String) { playbackPath = path }
+    func usePoolPath(_ path: String) { poolPath = path }
+    func downloadCookie(for url: URL) async throws -> CloudScopedDownloadCookie? {
+        guard url.path.contains("-cookie") || url.path.contains("-scoped"),
+              let host = url.host, let query = url.query else { return nil }
+        return CloudScopedDownloadCookie(name: "session", value: query.replacingOccurrences(of: "=", with: ""),
+                                         host: host, path: url.path)
+    }
     func useSourceFileID(_ fileID: String) { sourceFileID = fileID }
     func holdFolder() { folderHeld = true }
     func holdBegin() { beginHeld = true }
@@ -301,6 +373,7 @@ private actor FakeShareService: CloudDownloadService {
             throw RateLimitError(retryAfter: nil, message: "请求频繁")
         }
         if directFailure { throw CloudError.requestFailed("免转存不可用") }
+        if let poolPath { return URL(string: "https://\(assetHost)\(poolPath)?link=\(directCalls)")! }
         return URL(string: "https://\(assetHost)\(playbackPath ?? (directForbidden ? "/forbidden" : "/direct"))")!
     }
     func createTemporaryDirectory(name: String) async throws -> String {
@@ -342,6 +415,11 @@ private actor FakeShareService: CloudDownloadService {
         if fileID == "missing-copy" { throw XunleiDriveService.MissingItem() }
         guard fileID == "copied-file" || fileID == "shared-file" else { throw CloudError.invalidResponse }
         if failStoredLink { throw CloudServiceError.http(400, 23018) }
+        if let poolPath {
+            let link = poolPath.contains("-duplicate") ? 1 : storedCalls
+            let path = poolPath.contains("-scoped") ? "\(poolPath)-\(link)" : poolPath
+            return URL(string: "https://\(assetHost)\(path)?link=\(link)")!
+        }
         if let playbackPath { return URL(string: "https://\(assetHost)\(playbackPath)")! }
         let path = slowStored ? "slow" : failStoredConnection ? "connection-failure"
             : needsSession ? "needs-session" : rejectStoredDownload ? "rejected" : failStored ? "forbidden" : "copied"
@@ -444,6 +522,212 @@ private struct ShareFixture {
 
 @Suite
 struct QuarkDownloadTests {
+    @Test(arguments: [false, true]) @MainActor
+    func verifiedLinkPoolUsesTheSameShareSource(copied: Bool) async throws {
+        let service = FakeShareService()
+        let marker = UUID().uuidString
+        await service.usePoolPath("/pool-\(marker)-share")
+        if copied { await service.configure(directFailure: true) }
+        let fixture = try ShareFixture(service: service, size: Int64(LinkPoolProtocol.total))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [LinkPoolProtocol.self]
+            return configuration
+        }
+        var settings = fixture.manager.networkSettings
+        settings.linkPoolEnabled = true
+        settings.linkPoolConfirmed = true
+        fixture.manager.setNetworkSettings(settings)
+        let id = try fixture.add()
+        let active = try await fixture.wait(id) { item in
+            item.status == .failed || (item.notice?.contains("已启用链接池") == true
+                && LinkPoolProtocol.recorded(for: marker).filter { $0.1 != "bytes=0-0" }.count >= 2)
+        }
+        #expect(active.status == .downloading, "\(active.error ?? "")")
+        #expect(await service.sourceCalls == 1)
+        if copied {
+            #expect(await service.beginCalls == 1)
+            #expect(await service.storedCalls == 3)
+        } else {
+            #expect(await service.directCalls == 3)
+            #expect(await service.beginCalls == 0)
+        }
+        if copied {
+            fixture.manager.cancel(id)
+            let cancelled = try await fixture.wait(id) { $0.status == .cancelled || $0.status == .failed }
+            #expect(cancelled.status == .cancelled, "\(cancelled.error ?? "")")
+            #expect(!FileManager.default.fileExists(atPath: cancelled.partialURL.path))
+        } else {
+            fixture.manager.pause(id)
+            let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
+            #expect(paused.status == .paused, "\(paused.error ?? "")")
+        }
+    }
+
+    @Test @MainActor
+    func linkPoolRateLimitStopsPrefetchAndSchedulesCooldown() async throws {
+        let service = FakeShareService()
+        let marker = UUID().uuidString
+        await service.usePoolPath("/pool-\(marker)-limited")
+        let fixture = try ShareFixture(service: service, size: Int64(LinkPoolProtocol.total))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [LinkPoolProtocol.self]
+            return configuration
+        }
+        var settings = fixture.manager.networkSettings
+        settings.linkPoolEnabled = true
+        settings.linkPoolConfirmed = true
+        fixture.manager.setNetworkSettings(settings)
+        let candidate = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([candidate], accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        let limited = try await fixture.wait(id) { $0.status == .waitingRetry || $0.status == .failed }
+        #expect(limited.status == .waitingRetry, "\(limited.error ?? "")")
+        #expect(limited.retryNotBefore != nil)
+        #expect(await service.storedCalls == 2)
+        #expect(LinkPoolProtocol.recorded(for: marker).allSatisfy { $0.1 == "bytes=0-0" })
+        fixture.manager.pause(id)
+    }
+
+    @Test @MainActor
+    func slowLinkPoolSwitchPreservesBufferedRanges() async throws {
+        let service = FakeShareService()
+        let marker = UUID().uuidString
+        await service.usePoolPath("/pool-\(marker)-switch")
+        let fixture = try ShareFixture(service: service, size: Int64(LinkPoolProtocol.total))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [LinkPoolProtocol.self]
+            return configuration
+        }
+        var settings = fixture.manager.networkSettings
+        settings.linkPoolEnabled = true
+        settings.linkPoolConfirmed = true
+        fixture.manager.setNetworkSettings(settings)
+        let candidate = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([candidate], accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        for _ in 0..<1_400 {
+            let requests = LinkPoolProtocol.recorded(for: marker).filter { $0.1 != "bytes=0-0" }
+            if requests.count >= 8 || fixture.manager.items.first?.status == .failed { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let requests = LinkPoolProtocol.recorded(for: marker).filter { $0.1 != "bytes=0-0" }
+        #expect(requests.count >= 8, "链接未在持续低速后轮换")
+        for index in 0..<4 {
+            let segmentStart = index * LinkPoolProtocol.total / 4
+            let before = requests.first { $0.1.hasPrefix("bytes=\(segmentStart)-") }
+            let after = requests.first { $0.1.hasPrefix("bytes=\(segmentStart + 3 * 1024 * 1024)-") }
+            #expect(before != nil && after != nil && before?.0.query != after?.0.query)
+        }
+        fixture.manager.pause(id)
+        let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
+        #expect(paused.status == .paused, "\(paused.error ?? "")")
+        let ranges = try SharedParallelStorage.readRanges(item: paused, segments: #require(paused.segments))
+        #expect(ranges.reduce(0) { $0 + $1.end - $1.start } >= 12 * 1024 * 1024)
+        let file = try FileHandle(forReadingFrom: paused.partialURL)
+        defer { try? file.close() }
+        for range in ranges {
+            try file.seek(toOffset: UInt64(range.start))
+            let result = try file.read(upToCount: Int(range.end - range.start))
+            let data = try #require(result)
+            #expect(data.count == range.end - range.start)
+            #expect(data.allSatisfy { $0 == 0x5a })
+        }
+        fixture.manager.resume(id)
+        let resumed = try await fixture.wait(id) { $0.received > paused.received || $0.status == .failed }
+        #expect(resumed.status == .downloading, "\(resumed.error ?? "")")
+        #expect(resumed.notice?.contains("链接池未启用") == true)
+        #expect(await service.storedCalls == 4)
+        fixture.manager.pause(id)
+        let pausedAgain = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
+        #expect(pausedAgain.status == .paused, "\(pausedAgain.error ?? "")")
+    }
+
+    @Test(arguments: CloudProvider.allCases.filter { $0 != .baidu }) @MainActor
+    func verifiedLinkPoolUsesDistinctLinksForDriveDownloads(provider: CloudProvider) async throws {
+        let service = FakeShareService()
+        let marker = UUID().uuidString
+        await service.usePoolPath("/pool-\(marker)-\(provider == .pan115 ? "scoped" : "matching")")
+        let fixture = try ShareFixture(service: service, size: Int64(LinkPoolProtocol.total))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.cloudAccountLookup = { id in
+            id == "original" ? CloudAccount(id: id, name: "Original", cookies: [], provider: provider) : nil
+        }
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [LinkPoolProtocol.self]
+            return configuration
+        }
+        var settings = fixture.manager.networkSettings
+        settings.linkPoolEnabled = true
+        settings.linkPoolConfirmed = true
+        fixture.manager.setNetworkSettings(settings)
+        let candidate = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([candidate], accountID: "original", provider: provider))
+        let id = try #require(fixture.manager.items.first?.id)
+        let active = try await fixture.wait(id) { item in
+            item.status == .failed || (item.notice?.contains("已启用链接池") == true
+                && LinkPoolProtocol.recorded(for: marker).filter { $0.1 != "bytes=0-0" }.count >= 2)
+        }
+        #expect(active.status == .downloading, "\(active.error ?? "")")
+        #expect(await service.storedCalls == 3)
+        let used = Set(LinkPoolProtocol.recorded(for: marker).filter { $0.1 != "bytes=0-0" }.map { $0.0.query })
+        #expect(used.count >= 2)
+        if provider == .pan115 {
+            let requests = LinkPoolProtocol.recorded(for: marker).filter { $0.1 != "bytes=0-0" }
+            #expect(requests.allSatisfy {
+                guard let query = $0.0.query else { return false }
+                return $0.2 == "session=\(query.replacingOccurrences(of: "=", with: ""))"
+            })
+        }
+        fixture.manager.pause(id)
+        let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
+        #expect(paused.status == .paused, "\(paused.error ?? "")")
+    }
+
+    @Test(arguments: ["different", "version", "duplicate", "cookie", "unconfirmed"]) @MainActor
+    func unverifiedLinkPoolFallsBackToPrimary(mode: String) async throws {
+        let service = FakeShareService()
+        let marker = UUID().uuidString
+        await service.usePoolPath("/pool-\(marker)-\(mode)")
+        let fixture = try ShareFixture(service: service, size: Int64(LinkPoolProtocol.total))
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [LinkPoolProtocol.self]
+            return configuration
+        }
+        var settings = fixture.manager.networkSettings
+        settings.linkPoolEnabled = true
+        settings.linkPoolConfirmed = mode != "unconfirmed"
+        fixture.manager.setNetworkSettings(settings)
+        let candidate = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([candidate], accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        let active = try await fixture.wait(id) { item in
+            item.status == .failed || (item.sharedStorage == true
+                && LinkPoolProtocol.recorded(for: marker).contains { $0.1 != "bytes=0-0" })
+        }
+        #expect(active.status == .downloading, "\(active.error ?? "")")
+        #expect(await service.storedCalls == (mode == "unconfirmed" ? 1 : 3))
+        let used = LinkPoolProtocol.recorded(for: marker).filter { $0.1 != "bytes=0-0" }
+        #expect(used.allSatisfy { $0.0.query == "link=1" })
+        if mode != "unconfirmed" { #expect(active.notice?.contains("链接池未启用") == true) }
+        fixture.manager.pause(id)
+        let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
+        #expect(paused.status == .paused, "\(paused.error ?? "")")
+    }
+
     @Test @MainActor
     func proxyChangeRecreatesCloudDownloadSession() async throws {
         let fixture = try ShareFixture()

@@ -15,6 +15,8 @@ final class GlobalDownloadRateLimiter {
     private var waiters: [Waiter] = []
     private var timer: DispatchSourceTimer?
 
+    var isEnabled: Bool { queue.sync { rate > 0 } }
+
     func consumeIfAvailable(_ byteCount: Int) -> Bool {
         queue.sync {
             refill()
@@ -301,20 +303,22 @@ struct NetworkDownloadSettings: Codable, Equatable {
     var maxTotalSpeedBytesPerSecond: Int64 = 0
     var followSystemProxy: Bool = true
     var linkPoolEnabled: Bool = false
+    var linkPoolConfirmed: Bool = false
 
     init(simultaneousTasks: Int = 3, hddConnectionLimit: Int = 32,
          maxTotalSpeedBytesPerSecond: Int64 = 0, followSystemProxy: Bool = true,
-         linkPoolEnabled: Bool = false) {
+         linkPoolEnabled: Bool = false, linkPoolConfirmed: Bool = false) {
         self.simultaneousTasks = simultaneousTasks
         self.hddConnectionLimit = hddConnectionLimit
         self.maxTotalSpeedBytesPerSecond = maxTotalSpeedBytesPerSecond
         self.followSystemProxy = followSystemProxy
         self.linkPoolEnabled = linkPoolEnabled
+        self.linkPoolConfirmed = linkPoolConfirmed
     }
 
     enum CodingKeys: String, CodingKey {
         case simultaneousTasks, hddConnectionLimit, maxTotalSpeedBytesPerSecond,
-             followSystemProxy, linkPoolEnabled
+             followSystemProxy, linkPoolEnabled, linkPoolConfirmed
     }
 
     init(from decoder: Decoder) throws {
@@ -324,6 +328,7 @@ struct NetworkDownloadSettings: Codable, Equatable {
         maxTotalSpeedBytesPerSecond = try container.decodeIfPresent(Int64.self, forKey: .maxTotalSpeedBytesPerSecond) ?? 0
         followSystemProxy = try container.decodeIfPresent(Bool.self, forKey: .followSystemProxy) ?? true
         linkPoolEnabled = try container.decodeIfPresent(Bool.self, forKey: .linkPoolEnabled) ?? false
+        linkPoolConfirmed = try container.decodeIfPresent(Bool.self, forKey: .linkPoolConfirmed) ?? false
     }
 
     var isValid: Bool {

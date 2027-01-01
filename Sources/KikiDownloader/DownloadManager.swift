@@ -124,6 +124,7 @@ struct DownloadItem: Identifiable, Codable {
     var spaceNotice: String?
     var retryNotice: String?
     var retryNotBefore: Date?
+    var linkPoolEnabled: Bool?
     var cloudShare: CloudShareDownloadState?
     var cloudDrive: CloudDriveDownloadState?
 
@@ -155,6 +156,22 @@ private struct CloudPlaybackPromotion {
     let offset: Int64
     let probeEnd: Int64?
     let responseURL: URL
+}
+
+private enum CloudLinkPoolSource {
+    case stored(fileID: String, directoryID: String?)
+    case direct(CloudShareSource)
+
+    func fetch(using client: any CloudDownloadService) async throws -> (URL, CloudScopedDownloadCookie?) {
+        let url: URL
+        switch self {
+        case .stored(let fileID, let directoryID):
+            url = try await client.storedLink(fileID: fileID, directoryID: directoryID)
+        case .direct(let source):
+            url = try await client.directLink(source: source)
+        }
+        return (url, try await client.downloadCookie(for: url))
+    }
 }
 
 private final class Transfer {
@@ -270,6 +287,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private var storageAvailable = true
     private var transfers: [UUID: Transfer] = [:]
     private var parallelTransfers: [UUID: (token: UUID, transfer: ParallelTransfer)] = [:]
+    private var linkPools: [UUID: VerifiedCloudLinkPool] = [:]
+    private var linkPoolNotices: [UUID: String] = [:]
     private var cloudPlaybackProbes: [UUID: (token: UUID, probe: CloudPlaybackProbe)] = [:]
     private var sharePreparations: [UUID: Task<Void, Never>] = [:]
     @Published private var shareCleanups: [UUID: Task<Void, Never>] = [:]
@@ -1024,10 +1043,13 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
             }), let media = queuedDiskMedia[items[index].id] else { return }
             let id = items[index].id
+            linkPools[id] = nil
+            linkPoolNotices[id] = nil
             let recoverMissingCopy = items[index].recoverMissingCopyOnStart == true
             diskReservations[id] = DiskReservation(media: media,
                                                    connectionLimit: media.isHDD ? networkSettings.hddConnectionLimit : nil)
             queuedDiskMedia[id] = nil
+            items[index].linkPoolEnabled = networkSettings.linkPoolEnabled && networkSettings.linkPoolConfirmed
             items[index].status = .downloading
             guard saveOrReport() else {
                 items[index].status = .paused
@@ -1393,7 +1415,10 @@ final class DownloadManager: NSObject, ObservableObject {
                 throw CloudError.requestFailed("备用入口返回相同链接，未重复下载。")
             }
             try await beginShareDownload(id, url: url, account: account, usedAlternateLink: alternateLink,
-                                         downloadCookie: downloadCookie)
+                                         downloadCookie: downloadCookie,
+                                         poolSource: !alternateLink && refreshURL == nil && !forceRefresh
+                                            ? .stored(fileID: state.fileID, directoryID: state.directoryID) : nil,
+                                         poolClient: client)
         } catch {
             guard let index = index(for: id) else { return }
             if items[index].status == .pausing, let limited = error as? RateLimitError,
@@ -1555,7 +1580,10 @@ final class DownloadManager: NSObject, ObservableObject {
                 if stopSharePreparationIfNeeded(id) { return }
                 if let directURL {
                     let downloadCookie = try await client.downloadCookie(for: directURL)
-                    try await beginShareDownload(id, url: directURL, account: account, downloadCookie: downloadCookie)
+                    let sameSource = source.fileID == state.fileID && source.shareID == state.reference.id
+                    try await beginShareDownload(id, url: directURL, account: account, downloadCookie: downloadCookie,
+                                                 poolSource: !forceRefresh && sameSource ? .direct(source) : nil,
+                                                 poolClient: client)
                     return
                 }
             }
@@ -1642,7 +1670,10 @@ final class DownloadManager: NSObject, ObservableObject {
                     throw CloudError.requestFailed("备用入口返回相同链接，未重复下载。")
                 }
                 try await beginShareDownload(id, url: url, account: account, usedAlternateLink: alternateLink,
-                                             downloadCookie: downloadCookie)
+                                             downloadCookie: downloadCookie,
+                                             poolSource: !alternateLink && refreshURL == nil && !forceRefresh
+                                                ? .stored(fileID: copiedID, directoryID: directoryID) : nil,
+                                             poolClient: client)
             }
         } catch {
             guard let index = index(for: id) else { return }
@@ -1740,7 +1771,9 @@ final class DownloadManager: NSObject, ObservableObject {
     @MainActor
     private func beginShareDownload(_ id: UUID, url: URL, account: CloudAccount,
                                     usedAlternateLink: Bool = false,
-                                    downloadCookie: CloudScopedDownloadCookie? = nil) async throws {
+                                    downloadCookie: CloudScopedDownloadCookie? = nil,
+                                    poolSource: CloudLinkPoolSource? = nil,
+                                    poolClient: (any CloudDownloadService)? = nil) async throws {
         guard let index = index(for: id) else { throw CloudError.invalidResponse }
         let downloadAccount: CloudAccount
         if account.cloud == .tianyi {
@@ -1788,6 +1821,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 updated.validatorURL = response.url
                 updated.providerConnectionLimit = response.connectionLimit == Int.max ? nil : response.connectionLimit
                 updated.notice = "已按网盘来源标识和文件大小恢复分片；未逐字节验证旧数据。"
+                if updated.linkPoolEnabled == true {
+                    updated.notice! += "链接池未启用：恢复任务使用单链。"
+                }
                 items[current] = updated
                 do {
                     try persist()
@@ -1811,7 +1847,82 @@ final class DownloadManager: NSObject, ObservableObject {
         let shouldProbe = items[index].segments == nil && partial == 0 && limit > 1
         if shouldProbe { items[index].parallelDisabled = false }
         try persist()
+        if items[index].linkPoolEnabled == true {
+            let size = items[index].cloudDrive?.fileSize ?? items[index].cloudShare?.fileSize
+            if let size, size >= 200 * 1024 * 1024, shouldProbe, let poolSource, let poolClient {
+                linkPools[id] = try await prepareVerifiedLinkPool(
+                    id, url: url, cookies: cookies, account: downloadAccount, expected: size,
+                    source: poolSource, client: poolClient
+                )
+            } else {
+                linkPoolNotices[id] = "链接池未启用：文件较小、大小未知或当前任务不支持安全预取。"
+            }
+        }
+        try Task.checkCancellation()
+        guard let current = self.index(for: id), items[current].status == .downloading,
+              items[current].url == url else { throw CancellationError() }
+        if !shouldProbe, let notice = linkPoolNotices.removeValue(forKey: id) {
+            items[current].notice = notice
+            try persist()
+        }
         start(id, skipProbe: !shouldProbe, cloudCookies: cookies, usedAlternateLink: usedAlternateLink)
+    }
+
+    @MainActor
+    private func prepareVerifiedLinkPool(_ id: UUID, url: URL, cookies: CloudCookieJar,
+                                         account: CloudAccount, expected: Int64,
+                                         source: CloudLinkPoolSource,
+                                         client: any CloudDownloadService) async throws -> VerifiedCloudLinkPool? {
+        let primary: CloudResumeResponse
+        do {
+            primary = try await CloudResumeProbe(url: url, cookies: cookies, expected: expected,
+                                                  configuration: shareSessionConfiguration()).run()
+        } catch {
+            try Task.checkCancellation()
+            if error is RateLimitError { throw error }
+            let failure = error as NSError
+            NSLog("链接池主链接验证失败（%@，%ld），使用单链。", failure.domain, failure.code)
+            linkPoolNotices[id] = "链接池未启用：无法验证主链接，继续单链下载。"
+            return nil
+        }
+        guard primary.validator.hasPrefix("\"") else {
+            linkPoolNotices[id] = "链接池未启用：主链接未提供强 ETag，继续单链下载。"
+            return nil
+        }
+        var links = [VerifiedCloudLink(url: url, cookies: cookies)]
+        var seen = Set([url])
+        var connectionLimit = primary.connectionLimit
+        for _ in 0..<2 {
+            try Task.checkCancellation()
+            do {
+                let (candidate, scopedCookie) = try await source.fetch(using: client)
+                guard seen.insert(candidate).inserted else { continue }
+                let candidateCookies = try CloudCookieJar(account: account,
+                                                          storage: URLSessionConfiguration.ephemeral.httpCookieStorage)
+                if let scopedCookie { try candidateCookies.setDownloadCookie(scopedCookie, for: candidate) }
+                let response = try await CloudResumeProbe(url: candidate, cookies: candidateCookies, expected: expected,
+                                                          configuration: shareSessionConfiguration()).run()
+                guard response.url == primary.url, response.validator == primary.validator,
+                      candidateCookies.header(for: response.url) == cookies.header(for: primary.url) else {
+                    continue
+                }
+                connectionLimit = min(connectionLimit, response.connectionLimit)
+                links.append(VerifiedCloudLink(url: candidate, cookies: candidateCookies))
+            } catch {
+                try Task.checkCancellation()
+                if error is RateLimitError { throw error }
+                let failure = error as NSError
+                NSLog("链接池备用链接验证失败（%@，%ld），停止预取。", failure.domain, failure.code)
+                break
+            }
+        }
+        guard links.count > 1 else {
+            linkPoolNotices[id] = "链接池未启用：没有不同且可确认同一资源版本的直链，继续单链下载。"
+            return nil
+        }
+        return VerifiedCloudLinkPool(links: links, response: CloudResumeResponse(
+            url: primary.url, validator: primary.validator, connectionLimit: connectionLimit
+        ))
     }
 
     private func beginCachedXunleiResume(_ id: UUID, account: CloudAccount) throws -> Bool {
@@ -1828,7 +1939,15 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func stopSharePreparationIfNeeded(_ id: UUID) -> Bool {
-        guard let index = index(for: id) else { return true }
+        guard let index = index(for: id) else {
+            linkPools[id] = nil
+            linkPoolNotices[id] = nil
+            return true
+        }
+        if items[index].status != .downloading {
+            linkPools[id] = nil
+            linkPoolNotices[id] = nil
+        }
         switch items[index].status {
         case .pausing:
             items[index].status = .paused
@@ -1890,6 +2009,8 @@ final class DownloadManager: NSObject, ObservableObject {
                                      usedCachedLink: usedCachedLink)
             task.resume()
         } catch {
+            linkPools[id] = nil
+            linkPoolNotices[id] = nil
             if let spaceError = error as? InsufficientDiskSpace {
                 pauseForDiskSpace(at: index, error: spaceError)
             } else {
@@ -2076,11 +2197,28 @@ final class DownloadManager: NSObject, ObservableObject {
         guard providerLimit > 0 else { throw DownloadPerformanceError.invalidProviderLimit }
         let provider = item.isCloudTask ? item.cloud : nil
         let requested = try diskConnectionLimit(for: item, requested: connectionLimit(for: provider))
-        let limit = try effectiveConnectionLimit(min(requested, providerLimit),
+        let candidatePool = linkPools.removeValue(forKey: id)
+        let pool: VerifiedCloudLinkPool?
+        if let candidatePool, !usedCachedLink, !usedAlternateLink,
+           candidatePool.links.first?.url == (requestURL ?? item.url),
+           candidatePool.response.url == item.validatorURL,
+           candidatePool.response.validator == validator,
+           candidatePool.response.connectionLimit > 1 {
+            pool = candidatePool
+            items[index].notice = "已启用链接池（\(candidatePool.links.count) 条已验证直链）。"
+        } else {
+            pool = nil
+            if candidatePool != nil {
+                items[index].notice = "链接池未启用：主链接的资源、版本或并发限制已改变，继续单链下载。"
+            }
+        }
+        let poolLimit = pool?.response.connectionLimit ?? Int.max
+        let limit = try effectiveConnectionLimit(min(requested, providerLimit, poolLimit),
                                                  provider: provider, urls: urls)
         let transfer = ParallelTransfer(item: item, segments: segments, validator: validator,
                                         configuration: item.isCloudTask ? shareSessionConfiguration() : downloadSessionConfiguration(),
                                         cloudCookies: cloudCookies, requestURL: requestURL, usedCachedLink: usedCachedLink,
+                                        linkPool: pool,
                                         usedAlternateLink: usedAlternateLink, connectionLimit: limit,
                                         bufferBudget: writeBufferBudget,
                                         rateLimiter: rateLimiter,
@@ -2506,6 +2644,9 @@ extension DownloadManager: URLSessionDataDelegate {
                         self.items[index].notice = "文件较小或服务器不支持可靠分片，使用单连接下载。"
                         transfer.nextAction = .single
                     }
+                    if let notice = self.linkPoolNotices.removeValue(forKey: id) {
+                        self.items[index].notice = (self.items[index].notice ?? "") + notice
+                    }
                     guard self.saveOrReport() else { throw DownloadFailure.storageUnavailable }
                     accepted = true
                 }
@@ -2564,6 +2705,11 @@ extension DownloadManager: URLSessionDataDelegate {
                     ? "服务器未能安全续传，已从头下载。" : nil
                 if transfer.isProbe {
                     self.items[index].notice = "服务器未提供分片响应，使用单连接下载。"
+                    if let notice = self.linkPoolNotices.removeValue(forKey: id) {
+                        self.items[index].notice! += notice
+                    } else if self.linkPools[id] != nil {
+                        self.items[index].notice! += "链接池未启用。"
+                    }
                 }
                 guard self.saveOrReport() else { throw DownloadFailure.storageUnavailable }
             }
@@ -2638,6 +2784,10 @@ extension DownloadManager: URLSessionDataDelegate {
             guard let index = self.index(for: id), self.transfers[id] === transfer else { return }
             self.cloudPlaybackProbes.removeValue(forKey: id)?.probe.cancel()
             self.transfers[id] = nil
+            if transfer.nextAction != .parallel {
+                self.linkPools[id] = nil
+                self.linkPoolNotices[id] = nil
+            }
             self.items[index].received = received
             if self.items[index].status == .cancelling {
                 self.finishCancellation(id)

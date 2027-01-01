@@ -4,6 +4,18 @@ import Testing
 
 struct ParallelDownloadTests {
     @Test
+    func linkPoolSpeedMonitorRequiresWarmupAndSustainedSlowdown() {
+        var monitor = LinkPoolSpeedMonitor(floor: 1_000)
+        let samples: [(TimeInterval, Int64, Bool)] = [
+            (0, 0, false), (2, 4_000, false), (10, 4_000, false), (12, 4_000, false),
+            (14, 4_000, false), (16, 4_000, false), (18, 8_000, true),
+            (30, 8_000, false), (32, 8_000, false), (34, 8_000, false)
+        ]
+        let results = samples.map { monitor.sample(time: $0.0, bytes: $0.1, limited: $0.2) }
+        #expect(results == [false, false, false, false, false, true, false, false, false, false])
+    }
+
+    @Test
     func globalRateLimiterSharesRateAndHandlesLargeCallbacks() async {
         let limiter = GlobalDownloadRateLimiter()
         let session = URLSession(configuration: .ephemeral)
@@ -656,6 +668,7 @@ struct ParallelDownloadTests {
             #expect(settings.maxTotalSpeedBytesPerSecond == 123)
             #expect(!settings.followSystemProxy)
             #expect(settings.linkPoolEnabled == expected)
+            #expect(!settings.linkPoolConfirmed)
         }
     }
 

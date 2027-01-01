@@ -19,6 +19,46 @@ enum ParallelResult {
     case cloudRemoteFailure(String)
 }
 
+struct LinkPoolSpeedMonitor {
+    let floor: Double
+    private var started: TimeInterval?
+    private var lastTime: TimeInterval?
+    private var lastBytes: Int64 = 0
+    private var peak: Double = 0
+    private var lowSamples = 0
+
+    mutating func sample(time: TimeInterval, bytes: Int64, limited: Bool) -> Bool {
+        guard let lastTime, let started, time > lastTime, bytes >= lastBytes else {
+            self.started = time
+            self.lastTime = time
+            lastBytes = bytes
+            peak = 0
+            lowSamples = 0
+            return false
+        }
+        let speed = Double(bytes - lastBytes) / (time - lastTime)
+        self.lastTime = time
+        lastBytes = bytes
+        if limited {
+            self.started = time
+            peak = 0
+            lowSamples = 0
+            return false
+        }
+        peak = max(peak, speed)
+        if time - started >= 12, peak >= floor, speed < floor || speed < peak * 0.3 {
+            lowSamples += 1
+        } else {
+            lowSamples = 0
+        }
+        guard lowSamples >= 3 else { return false }
+        self.started = time
+        peak = 0
+        lowSamples = 0
+        return true
+    }
+}
+
 func isRetryableConnectionError(_ error: Error) -> Bool {
     let error = error as NSError
     guard error.domain == NSURLErrorDomain else { return false }
@@ -32,6 +72,7 @@ private final class SegmentTransfer {
     let index: Int
     let start: Int64
     let end: Int64
+    let poolIndex: Int?
     var written: Int64
     var lastSync: Int64
     var file: FileHandle?
@@ -39,11 +80,13 @@ private final class SegmentTransfer {
     var pendingRateCallbacks = 0
     var deferredCompletion: (URLSession, URLSessionTask, Error?)?
 
-    init(task: URLSessionDataTask, index: Int, start: Int64, end: Int64, written: Int64) {
+    init(task: URLSessionDataTask, index: Int, start: Int64, end: Int64, written: Int64,
+         poolIndex: Int? = nil) {
         self.task = task
         self.index = index
         self.start = start
         self.end = end
+        self.poolIndex = poolIndex
         self.written = written
         self.lastSync = written
     }
@@ -54,6 +97,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private let segments: [DownloadSegment]
     private let validator: String
     private let cloudCookies: CloudCookieJar?
+    private let linkPool: VerifiedCloudLinkPool?
     private let requestURL: URL
     private let usedCachedLink: Bool
     private let usedAlternateLink: Bool
@@ -73,6 +117,9 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private var sharedStorage: SharedParallelStorage?
     private var storageFailure = false
     private var flushTimer: DispatchSourceTimer?
+    private var speedTimer: DispatchSourceTimer?
+    private var poolOffset = 0
+    private var speedMonitor: LinkPoolSpeedMonitor?
     private var playbackWindow: StoredRange?
     private var probeWindow: StoredRange?
     private var playbackScheduling = false
@@ -80,6 +127,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     init(item: DownloadItem, segments: [DownloadSegment], validator: String,
          configuration: URLSessionConfiguration = .default,
          cloudCookies: CloudCookieJar? = nil, requestURL: URL? = nil, usedCachedLink: Bool = false,
+         linkPool: VerifiedCloudLinkPool? = nil,
          usedAlternateLink: Bool = false, connectionLimit: Int = 4,
          bufferBudget: WriteBufferBudget? = nil, rateLimiter: GlobalDownloadRateLimiter,
          bufferMegabytes: Int = 0,
@@ -88,6 +136,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         self.segments = segments
         self.validator = validator
         self.cloudCookies = cloudCookies
+        self.linkPool = linkPool
         self.requestURL = requestURL ?? item.url
         self.usedCachedLink = usedCachedLink
         self.usedAlternateLink = usedAlternateLink
@@ -99,6 +148,16 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         self.completed = completed
         self.sizes = Array(repeating: 0, count: segments.count)
         super.init()
+        if linkPool != nil {
+            let floor: Double
+            switch item.cloud {
+            case .quark: floor = 5 * 1024 * 1024
+            case .uc, .mobile: floor = 2 * 1024 * 1024
+            case .xunlei: floor = 512 * 1024
+            default: floor = 1024 * 1024
+            }
+            speedMonitor = LinkPoolSpeedMonitor(floor: floor)
+        }
         queue.maxConcurrentOperationCount = 1
         configuration.httpMaximumConnectionsPerHost = connectionLimit
         if cloudCookies != nil {
@@ -136,6 +195,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                     }
                 }
                 self.notifyProgress()
+                self.startSpeedTimer()
                 if self.sharedStorage != nil {
                     if self.connectionLimit == 4 {
                         for index in self.segments.indices {
@@ -262,8 +322,10 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 if end > cursor { selected = (index, cursor, end - 1); break }
             }
             guard let (index, start, end) = selected else { return }
-            let task = session.dataTask(with: try request(start: start, end: end))
-            active[task.taskIdentifier] = SegmentTransfer(task: task, index: index, start: start, end: end, written: 0)
+            let poolIndex = linkIndex(for: index)
+            let task = session.dataTask(with: try request(start: start, end: end, poolIndex: poolIndex))
+            active[task.taskIdentifier] = SegmentTransfer(task: task, index: index, start: start, end: end,
+                                                          written: 0, poolIndex: poolIndex)
             task.resume()
         }
     }
@@ -275,17 +337,28 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             let written = sizes[index]
             guard written < segment.end - segment.start + 1 else { continue }
             let start = segment.start + written
-            let task = session.dataTask(with: try request(start: start, end: segment.end))
+            let poolIndex = linkIndex(for: index)
+            let task = session.dataTask(with: try request(start: start, end: segment.end, poolIndex: poolIndex))
             active[task.taskIdentifier] = SegmentTransfer(
-                task: task, index: index, start: start, end: segment.end, written: written
+                task: task, index: index, start: start, end: segment.end, written: written, poolIndex: poolIndex
             )
             task.resume()
         }
     }
 
-    private func request(start: Int64, end: Int64) throws -> URLRequest {
-        var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData)
-        if let cloudCookies {
+    private func linkIndex(for segment: Int) -> Int? {
+        guard let linkPool, !linkPool.links.isEmpty else { return nil }
+        return (segment + poolOffset) % linkPool.links.count
+    }
+
+    private func cookies(for transfer: SegmentTransfer) -> CloudCookieJar? {
+        transfer.poolIndex.flatMap { linkPool?.links[$0].cookies } ?? cloudCookies
+    }
+
+    private func request(start: Int64, end: Int64, poolIndex: Int?) throws -> URLRequest {
+        let link = poolIndex.flatMap { linkPool?.links[$0] }
+        var request = URLRequest(url: link?.url ?? requestURL, cachePolicy: .reloadIgnoringLocalCacheData)
+        if let cloudCookies = link?.cookies ?? cloudCookies {
             guard let safe = shareRedirectRequest(request, cookies: cloudCookies) else {
                 throw ParallelError.invalidResponse
             }
@@ -307,9 +380,11 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         }
         guard start <= segment.end else { return }
         let end = min(segment.end, (storage.ranges.first(where: { $0.start > start })?.start ?? (segment.end + 1)) - 1)
-        let request = try request(start: start, end: end)
+        let poolIndex = linkIndex(for: index)
+        let request = try request(start: start, end: end, poolIndex: poolIndex)
         let task = session.dataTask(with: request)
-        active[task.taskIdentifier] = SegmentTransfer(task: task, index: index, start: start, end: end, written: 0)
+        active[task.taskIdentifier] = SegmentTransfer(task: task, index: index, start: start, end: end,
+                                                      written: 0, poolIndex: poolIndex)
         task.resume()
     }
 
@@ -338,6 +413,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         ended = true
         flushTimer?.cancel()
         flushTimer = nil
+        speedTimer?.cancel()
+        speedTimer = nil
         var finalResult = result
         if let storage = sharedStorage {
             do {
@@ -370,6 +447,38 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         timer.resume()
     }
 
+    private func startSpeedTimer() {
+        guard linkPool != nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            self?.queue.addOperation { [weak self] in
+                guard let self, !self.ended, self.stopping == nil, !self.active.isEmpty else { return }
+                let slow = self.speedMonitor?.sample(time: ProcessInfo.processInfo.systemUptime,
+                                                     bytes: self.sizes.reduce(0, +),
+                                                     limited: self.rateLimiter.isEnabled
+                                                        || self.playbackWindow != nil || self.probeWindow != nil) ?? false
+                guard slow, self.item.expected - self.sizes.reduce(0, +) > 8 * 1024 * 1024,
+                      let pool = self.linkPool else { return }
+                do {
+                    try self.sharedStorage?.flush()
+                } catch {
+                    self.storageFailure = true
+                    self.stopAll(.failed("保存共写文件失败：\(error.localizedDescription)"))
+                    return
+                }
+                self.poolOffset = (self.poolOffset + 1) % pool.links.count
+                for transfer in self.active.values where !transfer.reprioritized {
+                    transfer.reprioritized = true
+                    transfer.task.cancel()
+                    self.rateLimiter.cancel(transfer.task)
+                }
+            }
+        }
+        speedTimer = timer
+        timer.resume()
+    }
+
     private func notifyProgress() {
         let total = sizes.reduce(0, +)
         DispatchQueue.main.async { self.progress(total) }
@@ -378,8 +487,9 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let cloudCookies else { completionHandler(request); return }
+        guard cloudCookies != nil else { completionHandler(request); return }
         guard !usedCachedLink, let transfer = active[task.taskIdentifier],
+              let cloudCookies = cookies(for: transfer),
               var safe = shareRedirectRequest(request, cookies: cloudCookies) else {
             completionHandler(nil)
             return
@@ -453,7 +563,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             } else if cloudCookies != nil {
                 throw ParallelError.invalidResponse
             }
-            if let cloudCookies, http.statusCode == 412 {
+            if let cloudCookies = cookies(for: transfer), http.statusCode == 412 {
                 let request = dataTask.currentRequest
                 let url = http.url
                 let refreshURL: URL? = request.flatMap { request in
@@ -588,7 +698,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             do {
                 if transfer.reprioritized {
                     if playbackScheduling { try startPlaybackSegments() }
-                    else { try startSharedSegment(transfer.index) }
+                    else if sharedStorage != nil { try startSharedSegment(transfer.index) }
+                    else { try startLegacySegments() }
                 } else if let error {
                     stopAll(isRetryableConnectionError(error)
                         ? .connectionFailed(error.localizedDescription) : .failed(error.localizedDescription))

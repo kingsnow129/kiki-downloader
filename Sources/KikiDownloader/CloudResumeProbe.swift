@@ -6,6 +6,16 @@ struct CloudResumeResponse {
     let connectionLimit: Int
 }
 
+struct VerifiedCloudLink {
+    let url: URL
+    let cookies: CloudCookieJar
+}
+
+struct VerifiedCloudLinkPool {
+    let links: [VerifiedCloudLink]
+    let response: CloudResumeResponse
+}
+
 final class CloudResumeProbe: NSObject, URLSessionDataDelegate {
     private let url: URL
     private let cookies: CloudCookieJar

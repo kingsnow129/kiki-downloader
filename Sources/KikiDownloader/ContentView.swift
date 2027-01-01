@@ -2103,14 +2103,29 @@ struct ContentView: View {
                                 HStack(alignment: .center, spacing: 12) {
                                     Text("换链加速")
                                         .frame(width: 112, alignment: .leading)
-                                    Toggle("链接池换链加速", isOn: .constant(false))
-                                    .disabled(true)
+                                    Toggle("链接池换链加速", isOn: Binding(
+                                        get: { manager.networkSettings.linkPoolEnabled && manager.networkSettings.linkPoolConfirmed },
+                                        set: { enabled in
+                                            if enabled {
+                                                let alert = NSAlert()
+                                                alert.alertStyle = .warning
+                                                alert.messageText = "开启链接池换链加速？"
+                                                alert.informativeText = "开启后，大文件会额外请求下载直链，可能触发网盘限速或临时封禁。只有能确认同一文件版本的链接才会用于分流和低速换链；其他情况保持单链。"
+                                                alert.addButton(withTitle: "开启")
+                                                alert.addButton(withTitle: "取消")
+                                                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                                            }
+                                            var settings = manager.networkSettings
+                                            settings.linkPoolEnabled = enabled
+                                            settings.linkPoolConfirmed = enabled
+                                            manager.setNetworkSettings(settings)
+                                        }))
                                     .toggleStyle(.switch)
                                     .controlSize(.small)
                                 }
                                 HStack(alignment: .top, spacing: 12) {
                                     Color.clear.frame(width: 112, height: 1)
-                                    Text("尚未实现，暂不可用；现有的失效或 412 备用取链不受影响。")
+                                    Text("仅对可确认同一文件版本的网盘大文件生效；设置从下次启动任务生效。现有失效或 412 备用取链不受影响。")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
