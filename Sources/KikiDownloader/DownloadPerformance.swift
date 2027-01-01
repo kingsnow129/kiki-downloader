@@ -16,6 +16,7 @@ final class GlobalDownloadRateLimiter {
     private var timer: DispatchSourceTimer?
 
     var isEnabled: Bool { queue.sync { rate > 0 } }
+    var bytesPerSecond: Int64 { queue.sync { rate } }
 
     func consumeIfAvailable(_ byteCount: Int) -> Bool {
         queue.sync {

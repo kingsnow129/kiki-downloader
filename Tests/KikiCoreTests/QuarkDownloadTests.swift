@@ -72,11 +72,26 @@ private final class SchedulingProtocol: URLProtocol {
     private static var accelerated: Set<String> = []
     private static var warmed: Set<String> = []
     private static var halfStalled: Set<String> = []
+    /// false: a request still has to be dropped; true: it was dropped.
+    private static var drops: [String: Bool] = [:]
+
+    static func dropOne(_ key: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        drops[key] = false
+    }
+
+    static func dropped(_ key: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return drops[key] == true
+    }
     private var ordinal = 0
     private let lock = NSLock()
     private let identifier = UUID()
     private var stopped = false
     private var offset = 0
+    private var requestStart = 0
     private var end = 0
     private var key = ""
     private var slow = false
@@ -95,6 +110,7 @@ private final class SchedulingProtocol: URLProtocol {
         accelerated.remove(key)
         warmed.remove(key)
         halfStalled.remove(key)
+        drops[key] = nil
     }
 
     static func stallHalf(_ key: String) {
@@ -145,6 +161,7 @@ private final class SchedulingProtocol: URLProtocol {
         }
         key = url.path
         offset = first
+        requestStart = first
         end = last
         slow = key.contains("-slow-") && first < total / 4
         Self.stateLock.lock()
@@ -166,6 +183,17 @@ private final class SchedulingProtocol: URLProtocol {
             let running = !stopped
             lock.unlock()
             guard running else { return }
+            Self.stateLock.lock()
+            let drop = ordinal == 1 && offset > requestStart && Self.drops[key] == false
+            if drop {
+                Self.drops[key] = true
+                Self.active[key]?.remove(identifier)
+            }
+            Self.stateLock.unlock()
+            if drop {
+                client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                return
+            }
             let count = min(fast ? 512 * 1024 : stalled ?? (warm ? 8_192 : slow ? 1_024
                             : key.contains("-slow-") ? 100_000 : 1_024),
                             end - offset + 1)
@@ -709,6 +737,39 @@ struct QuarkDownloadTests {
         fixture.manager.resume(id)
         let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
         #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 0x5a, count: 16 * 1024 * 1024))
+    }
+
+    @Test @MainActor
+    func droppedConnectionResumesItsRangeWhileOthersContinue() async throws {
+        let service = FakeShareService()
+        let path = "/scheduler-slow-drop-\(UUID().uuidString)"
+        await service.usePoolPath(path)
+        let fixture = try ShareFixture(service: service, size: 16 * 1024 * 1024)
+        defer {
+            SchedulingProtocol.clear(path)
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [SchedulingProtocol.self]
+            return configuration
+        }
+        SchedulingProtocol.dropOne(path)
+        SchedulingProtocol.setWarm(path)
+        let file = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([file], accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        for _ in 0..<1_000 {
+            if SchedulingProtocol.dropped(path) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(SchedulingProtocol.dropped(path))
+        SchedulingProtocol.accelerate(path)
+        let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(!(completed.notice ?? "").contains("重试"), "\(completed.notice ?? "")")
         #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 0x5a, count: 16 * 1024 * 1024))
     }
 

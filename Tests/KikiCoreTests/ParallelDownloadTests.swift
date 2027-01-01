@@ -77,7 +77,7 @@ struct ParallelDownloadTests {
         func step(_ speed: Int64, suspended: Bool = false) -> Int {
             time += 2
             total += speed * 2
-            _ = climber.sample(time: time, total: total, saturated: true, suspended: suspended)
+            _ = climber.sample(time: time, total: total, active: 128, suspended: suspended)
             return climber.count
         }
         let ramp = [100, 100, 100].map { step($0) }
@@ -91,12 +91,57 @@ struct ParallelDownloadTests {
 
         var suspended = ConnectionClimber(maximum: 128)
         for round in 1...3 {
-            _ = suspended.sample(time: Double(round * 2), total: Int64(round * 200), saturated: true, suspended: false)
+            _ = suspended.sample(time: Double(round * 2), total: Int64(round * 200), active: 128, suspended: false)
         }
         #expect(suspended.count == 44)
-        let reverted = suspended.sample(time: 8, total: 800, saturated: true, suspended: true)
+        let reverted = suspended.sample(time: 8, total: 800, active: 128, suspended: true)
         #expect(reverted)
         #expect(suspended.count == 22)
+    }
+
+    @Test
+    func connectionClimberShrinksWhenIdleOrFailingAndProbesBandwidthOnHTTP2() {
+        var idle = ConnectionClimber(maximum: 128)
+        for round in 1...2 {
+            _ = idle.sample(time: Double(round * 2), total: Int64(round * 200), active: 0, suspended: false)
+        }
+        #expect(idle.count == 22)
+        for round in 3...5 {
+            _ = idle.sample(time: Double(round * 2), total: Int64(round * 200), active: 2, suspended: false)
+        }
+        #expect(idle.count == 11)
+
+        var failing = ConnectionClimber(maximum: 128)
+        let shrunk = (0..<5).map { _ in failing.connectionFailed(time: 10) }
+        #expect(shrunk == [false, false, false, false, true])
+        #expect(failing.count == 11)
+
+        var multiplexed = ConnectionClimber(maximum: 128)
+        for round in 1...3 {
+            _ = multiplexed.sample(time: Double(round * 2), total: Int64(round * 200), active: 128,
+                                   suspended: false, multiplexed: true)
+        }
+        #expect(multiplexed.count == 33)
+    }
+
+    @Test
+    func streamBudgetHalvesOnErrorsRecoversAndFollowsTheSpeedLimit() {
+        var budget = StreamBudget(perConnection: 8)
+        budget.connectionFailed(time: 10)
+        budget.connectionFailed(time: 11)
+        #expect(budget.perConnection == 4)
+        budget.recover(time: 11)
+        #expect(budget.perConnection == 4)
+        budget.recover(time: 12)
+        #expect(budget.perConnection == 8)
+        budget.pace(speed: 200, limit: 100)
+        #expect(budget.perConnection == 4)
+        budget.pace(speed: 50, limit: 100)
+        #expect(budget.perConnection == 8)
+        var paced = StreamBudget(perConnection: 8)
+        paced.pace(speed: 200, limit: 100)
+        paced.recover(time: 0)
+        #expect(paced.perConnection == 8)
     }
 
     @Test

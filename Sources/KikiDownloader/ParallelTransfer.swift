@@ -225,50 +225,153 @@ struct ConnectionClimber {
     private(set) var count: Int
     private var previous: (time: TimeInterval, total: Int64)?
     private var speeds: [Double] = []
-    private var trial: (from: Int, started: TimeInterval, speeds: [Double])?
+    private var peak = 0.0
+    private var trial: (from: Int, started: TimeInterval, speed: Double, bandwidth: Bool, speeds: [Double])?
     private var failures = 0
     private var blockedUntil: TimeInterval = 0
+    private var bandwidthFailures = 0
+    private var bandwidthBlockedUntil: TimeInterval = 0
+    private var bandwidthCeiling: Int?
+    private var idleSince: TimeInterval?
+    private var errorCount = 0
+    private var errorWindowStart: TimeInterval = 0
 
     init(maximum: Int) {
         self.maximum = maximum
         count = initialConnectionCount(limit: maximum)
     }
 
-    /// Returns true when `count` changed. `saturated` means every connection has work.
-    mutating func sample(time: TimeInterval, total: Int64, saturated: Bool, suspended: Bool) -> Bool {
+    private var window: TimeInterval { max(2, log2(Double(max(2, speeds.count))).rounded(.up)) }
+
+    /// Returns true when `count` changed. `multiplexed` means HTTP/2, where connections
+    /// carry several requests and idle ones cost little.
+    mutating func sample(time: TimeInterval, total: Int64, active: Int, suspended: Bool,
+                         multiplexed: Bool = false) -> Bool {
         let last = previous
         previous = (time, total)
         if suspended {
             previous = nil
+            idleSince = nil
             guard let trial else { return false }
             count = trial.from
             self.trial = nil
             return true
         }
+        if !multiplexed, trial == nil, speeds.count >= 2, count >= 2, active * 2 < count {
+            guard let since = idleSince else {
+                idleSince = time
+                return false
+            }
+            guard time - since >= window else { return false }
+            idleSince = nil
+            count = max(active + active / 2, count / 2, 1)
+            return true
+        }
+        idleSince = nil
         guard let last, time > last.time, total > last.total else { return false }
         let speed = Double(total - last.total) / (time - last.time)
+        let mean = speeds.isEmpty ? speed : speeds.reduce(0, +) / Double(speeds.count)
+        let noise = speeds.isEmpty ? 0
+            : (speeds.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(speeds.count)).squareRoot()
         if var current = trial {
             current.speeds.append(speed)
             trial = current
             guard current.speeds.count >= 3 else { return false }
             trial = nil
-            let mean = speeds.reduce(0, +) / Double(speeds.count)
-            let noise = (speeds.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(speeds.count)).squareRoot()
-            if current.speeds.reduce(0, +) / Double(current.speeds.count) > mean + noise {
-                failures = 0
+            let result = current.speeds.reduce(0, +) / Double(current.speeds.count)
+            if result > (current.bandwidth ? current.speed : mean) + noise {
+                if current.bandwidth { bandwidthFailures = 0 } else { failures = 0 }
                 speeds = current.speeds
+                peak = max(peak, result)
                 return false
             }
             count = current.from
-            failures += 1
-            blockedUntil = time + (time - current.started) * Double(1 << min(10, failures))
+            let duration = time - current.started
+            if current.bandwidth {
+                bandwidthFailures += 1
+                bandwidthBlockedUntil = time + duration * Double(1 << min(10, bandwidthFailures))
+                if bandwidthFailures >= 2 { bandwidthCeiling = current.from }
+            } else {
+                failures += 1
+                blockedUntil = time + duration * Double(1 << min(10, failures))
+            }
             return true
         }
         speeds = Array((speeds + [speed]).suffix(8))
-        guard saturated, speeds.count >= 2, count < maximum, time >= blockedUntil else { return false }
-        trial = (count, time, [])
-        count = min(maximum, count * 2)
+        // At peak speed HTTP/2 only tries half as many extra connections, to find more bandwidth.
+        let bandwidth = multiplexed && speed >= peak
+        peak = max(peak, speed)
+        let ceiling = bandwidth ? min(maximum, bandwidthCeiling ?? maximum) : maximum
+        guard active >= count, speeds.count >= 2, count < ceiling,
+              time >= (bandwidth ? bandwidthBlockedUntil : blockedUntil) else { return false }
+        trial = (count, time, speed, bandwidth, [])
+        count = min(ceiling, bandwidth ? count + max(1, count / 2) : count * 2)
         return true
+    }
+
+    /// HTTP/1.1: repeated connection errors halve the connections.
+    mutating func connectionFailed(time: TimeInterval) -> Bool {
+        if time - errorWindowStart >= window {
+            errorWindowStart = time
+            errorCount = 0
+        }
+        errorCount += 1
+        guard errorCount >= max(2, Int(Double(count).squareRoot().rounded(.up))) else { return false }
+        errorCount = 0
+        let previousCount = trial?.from ?? count
+        trial = nil
+        count = max(1, previousCount / 2)
+        failures += 1
+        blockedUntil = time + window * Double(1 << min(10, failures))
+        return true
+    }
+
+    /// Adds connections without a trial when the per-connection stream limit leaves requests waiting.
+    mutating func expand(to needed: Int) -> Bool {
+        let next = min(maximum, needed, count * 2)
+        guard trial == nil, next > count else { return false }
+        count = next
+        return true
+    }
+}
+
+/// GeZi's HTTP/2 streams per connection: halved after errors, restored with backoff,
+/// and steered by the global speed limit.
+struct StreamBudget {
+    private let initial: Int
+    private(set) var perConnection: Int
+    private var ceiling: Int?
+    private var failures = 0
+    private var blockedUntil: TimeInterval = 0
+
+    init(perConnection: Int) {
+        initial = max(1, perConnection)
+        self.perConnection = initial
+    }
+
+    mutating func connectionFailed(time: TimeInterval) {
+        guard time >= blockedUntil else { return }
+        perConnection = max(1, perConnection / 2)
+        ceiling = perConnection
+        failures += 1
+        blockedUntil = time + Double(1 << min(10, failures))
+    }
+
+    mutating func recover(time: TimeInterval) {
+        guard let current = ceiling else {
+            perConnection = initial
+            return
+        }
+        guard time >= blockedUntil else { return }
+        let next = min(initial, current * 2)
+        perConnection = next
+        ceiling = next < initial ? next : nil
+        blockedUntil = time + Double(1 << min(10, max(1, failures)))
+    }
+
+    mutating func pace(speed: Double, limit: Double) {
+        if speed < limit { perConnection = min(ceiling ?? initial, perConnection * 2) }
+        else if speed > limit { perConnection = max(1, perConnection / 2) }
     }
 }
 
@@ -386,6 +489,9 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private var sessions: [URLSession] = []
     private let sessionConfiguration: URLSessionConfiguration
     private var climber: ConnectionClimber?
+    private var streamBudget: StreamBudget?
+    private var failedOffsets: [Int64: Int] = [:]
+    private var pacedBytes: (time: TimeInterval, total: Int64)?
     private var protocolSession: URLSession?
     /// nil until the protocol probe answers; treated like HTTP/1.1 until then.
     private var isHTTP1: Bool? = false
@@ -442,6 +548,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         // Up to four requests get one connection each, so the protocol makes no difference.
         if cloudCookies != nil, connectionLimit > 4 {
             climber = ConnectionClimber(maximum: connectionLimit)
+            let connections = initialConnectionCount(limit: connectionLimit)
+            streamBudget = StreamBudget(perConnection: (connectionLimit + connections - 1) / connections)
             isHTTP1 = nil
         }
         if cloudCookies != nil, item.sharedStorage == true {
@@ -474,7 +582,46 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     }
 
     private var streamLimit: Int {
-        isHTTP1 == false ? targetConnectionLimit : min(targetConnectionLimit, connectionCount)
+        guard isHTTP1 == false else { return min(targetConnectionLimit, connectionCount) }
+        guard let streamBudget else { return targetConnectionLimit }
+        return min(targetConnectionLimit, connectionCount * streamBudget.perConnection)
+    }
+
+    /// Like GeZi, drops a failed connection and resumes its range while others keep receiving.
+    private func recoverConnection(_ transfer: SegmentTransfer) -> Bool {
+        let offset = transfer.start + transfer.written
+        guard cloudCookies != nil, playbackScheduling, failedOffsets[offset, default: 0] < 2,
+              active.values.contains(where: { $0.written > 0 }) else { return false }
+        failedOffsets[offset, default: 0] += 1
+        let time = ProcessInfo.processInfo.systemUptime
+        if isHTTP1 == true {
+            _ = climber?.connectionFailed(time: time)
+        } else {
+            streamBudget?.connectionFailed(time: time)
+        }
+        // Requests already running on the old session are allowed to finish.
+        let old = sessions.indices.contains(transfer.session) ? sessions[transfer.session] : nil
+        if let old {
+            sessions[transfer.session] = URLSession(configuration: old.configuration,
+                                                    delegate: self, delegateQueue: queue)
+            old.finishTasksAndInvalidate()
+        }
+        return true
+    }
+
+    /// Steers HTTP/2 streams by the global speed limit, or restores them after errors.
+    private func tuneStreams(time: TimeInterval, limited: Bool) {
+        guard isHTTP1 == false, streamBudget != nil else { return }
+        let total = sizes.reduce(0, +)
+        let last = pacedBytes
+        pacedBytes = (time, total)
+        let rate = rateLimiter.bytesPerSecond
+        if rate > 0, let last, time > last.time {
+            streamBudget?.pace(speed: Double(total - last.total) / (time - last.time), limit: Double(rate))
+        } else if !limited, let perConnection = streamBudget?.perConnection {
+            streamBudget?.recover(time: time)
+            _ = climber?.expand(to: (connectionLimit + perConnection - 1) / perConnection)
+        }
     }
 
     private func addSessions() {
@@ -861,14 +1008,18 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                     changed = true
                 }
                 // Read before `sample`, which holds exclusive access to `climber`.
-                let saturated = active.count >= self.connectionCount
+                let running = active.count
+                let multiplexed = self.isHTTP1 == false
+                let streams = self.streamLimit
                 if self.isHTTP1 != nil, self.climber?.sample(
                     time: ProcessInfo.processInfo.systemUptime, total: self.sizes.reduce(0, +),
-                    saturated: saturated,
-                    suspended: limited || self.adaptiveConcurrency?.isThrottled == true) == true {
+                    active: running,
+                    suspended: limited || self.adaptiveConcurrency?.isThrottled == true,
+                    multiplexed: multiplexed) == true {
                     changed = true
                 }
-                if changed {
+                self.tuneStreams(time: ProcessInfo.processInfo.systemUptime, limited: limited)
+                if changed || streams != self.streamLimit {
                     do {
                         try self.applyConnectionLimits()
                     } catch {
@@ -1196,6 +1347,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                     if playbackScheduling { try startPlaybackSegments() }
                     else if sharedStorage != nil { try startSharedSegment(transfer.index) }
                     else { try startLegacySegments() }
+                } else if let error, isRetryableConnectionError(error), recoverConnection(transfer) {
+                    try startPlaybackSegments()
                 } else if let error {
                     stopAll(isRetryableConnectionError(error)
                         ? .connectionFailed(error.localizedDescription) : .failed(error.localizedDescription))
