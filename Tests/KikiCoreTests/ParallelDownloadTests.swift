@@ -59,8 +59,44 @@ struct ParallelDownloadTests {
     }
 
     @Test
-    func cloudSessionsSpreadStreamsAcrossConnections() {
-        #expect([1, 4, 128, 512, 2_048].map { cloudSessionCount(connectionLimit: $0) } == [1, 2, 2, 8, 32])
+    func connectionHealthMonitorRetiresOnlyConnectionsThatStallAlone() {
+        var monitor = ConnectionHealthMonitor()
+        for _ in 0..<5 { #expect(monitor.sample(progress: [0: 0, 1: 0], rounds: 3).isEmpty) }
+        for _ in 0..<2 { #expect(monitor.sample(progress: [0: 0, 1: 10], rounds: 3).isEmpty) }
+        #expect(monitor.sample(progress: [0: 0, 1: 10], rounds: 3) == [0])
+        #expect(monitor.sample(progress: [0: 0, 1: 10], rounds: 3).isEmpty)
+    }
+
+    @Test
+    func connectionClimberKeepsOnlyRampsThatRaiseSpeed() {
+        #expect([1, 4, 128, 2_048].map { initialConnectionCount(limit: $0) } == [1, 4, 22, 90])
+
+        var climber = ConnectionClimber(maximum: 128)
+        var time = 0.0
+        var total: Int64 = 0
+        func step(_ speed: Int64, suspended: Bool = false) -> Int {
+            time += 2
+            total += speed * 2
+            _ = climber.sample(time: time, total: total, saturated: true, suspended: suspended)
+            return climber.count
+        }
+        let ramp = [100, 100, 100].map { step($0) }
+        #expect(ramp == [22, 22, 44])
+        // A faster trial is kept and the next one starts.
+        let kept = [200, 200, 200, 200].map { step($0) }
+        #expect(kept == [44, 44, 44, 88])
+        // No improvement goes back and cools down.
+        let undone = [200, 200, 200, 200].map { step($0) }
+        #expect(undone == [88, 88, 44, 44])
+
+        var suspended = ConnectionClimber(maximum: 128)
+        for round in 1...3 {
+            _ = suspended.sample(time: Double(round * 2), total: Int64(round * 200), saturated: true, suspended: false)
+        }
+        #expect(suspended.count == 44)
+        let reverted = suspended.sample(time: 8, total: 800, saturated: true, suspended: true)
+        #expect(reverted)
+        #expect(suspended.count == 22)
     }
 
     @Test

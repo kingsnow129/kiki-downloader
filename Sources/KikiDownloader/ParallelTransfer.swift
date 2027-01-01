@@ -118,10 +118,14 @@ struct AdaptiveCloudConcurrency {
         target = maximum
     }
 
+    var baselineSamples: Int { samples }
     var isThrottled: Bool { systemicSlow || reduced }
+    var isReduced: Bool { reduced }
 
-    /// `bytes` holds the bytes received so far by each active stream.
-    mutating func sample(time: TimeInterval, bytes: [Int: Int64], limited: Bool) -> Int? {
+    /// `bytes` holds the bytes received so far by each active stream. `streams` is how many
+    /// can run at once when the connection ramp allows fewer than `target`.
+    mutating func sample(time: TimeInterval, bytes: [Int: Int64], limited: Bool,
+                         streams: Int? = nil) -> Int? {
         if limited {
             let changed = target != maximum
             self = AdaptiveCloudConcurrency(maximum: maximum)
@@ -133,7 +137,7 @@ struct AdaptiveCloudConcurrency {
         }.sorted()
         previous = bytes.mapValues { (time, $0) }
         // Fewer streams than requested means the file is ending, not that the server is slow.
-        guard speeds.count >= 2, bytes.count >= target else {
+        guard speeds.count >= 2, bytes.count >= min(target, streams ?? target) else {
             slowRounds = 0
             return nil
         }
@@ -208,10 +212,118 @@ struct AdaptiveCloudConcurrency {
     }
 }
 
-/// A single URLSession puts all HTTP/2 requests on one TCP connection; GeZi spreads
-/// about 64 streams over each connection and always uses at least two.
-func cloudSessionCount(connectionLimit: Int) -> Int {
-    min(connectionLimit, max(2, (connectionLimit + 63) / 64), 64)
+/// GeZi starts with about twice the square root of the concurrency limit. Each connection is
+/// its own URLSession, because one session may put every HTTP/2 request on a single TCP connection.
+func initialConnectionCount(limit: Int) -> Int {
+    min(limit, max(1, 2 * Int(Double(limit).squareRoot())))
+}
+
+/// GeZi's connection ramp: double while the trial is clearly faster than usual,
+/// otherwise go back and wait longer after every failure.
+struct ConnectionClimber {
+    let maximum: Int
+    private(set) var count: Int
+    private var previous: (time: TimeInterval, total: Int64)?
+    private var speeds: [Double] = []
+    private var trial: (from: Int, started: TimeInterval, speeds: [Double])?
+    private var failures = 0
+    private var blockedUntil: TimeInterval = 0
+
+    init(maximum: Int) {
+        self.maximum = maximum
+        count = initialConnectionCount(limit: maximum)
+    }
+
+    /// Returns true when `count` changed. `saturated` means every connection has work.
+    mutating func sample(time: TimeInterval, total: Int64, saturated: Bool, suspended: Bool) -> Bool {
+        let last = previous
+        previous = (time, total)
+        if suspended {
+            previous = nil
+            guard let trial else { return false }
+            count = trial.from
+            self.trial = nil
+            return true
+        }
+        guard let last, time > last.time, total > last.total else { return false }
+        let speed = Double(total - last.total) / (time - last.time)
+        if var current = trial {
+            current.speeds.append(speed)
+            trial = current
+            guard current.speeds.count >= 3 else { return false }
+            trial = nil
+            let mean = speeds.reduce(0, +) / Double(speeds.count)
+            let noise = (speeds.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(speeds.count)).squareRoot()
+            if current.speeds.reduce(0, +) / Double(current.speeds.count) > mean + noise {
+                failures = 0
+                speeds = current.speeds
+                return false
+            }
+            count = current.from
+            failures += 1
+            blockedUntil = time + (time - current.started) * Double(1 << min(10, failures))
+            return true
+        }
+        speeds = Array((speeds + [speed]).suffix(8))
+        guard saturated, speeds.count >= 2, count < maximum, time >= blockedUntil else { return false }
+        trial = (count, time, [])
+        count = min(maximum, count * 2)
+        return true
+    }
+}
+
+/// Reads the protocol the server negotiates, which URLSession only reports after a request.
+private final class ProtocolProbe: NSObject, URLSessionDataDelegate {
+    private let cookies: CloudCookieJar
+    private let completion: (Bool) -> Void
+    private var protocolName: String?
+    private var responded = false
+
+    init(cookies: CloudCookieJar, completion: @escaping (Bool) -> Void) {
+        self.cookies = cookies
+        self.completion = completion
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(shareRedirectRequest(request, cookies: cookies))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        responded = true
+        completionHandler(.cancel)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        protocolName = metrics.transactionMetrics.last?.networkProtocolName
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        // With no answer at all, assume HTTP/1.1 and ramp up carefully.
+        completion(protocolName.map { $0.hasPrefix("http/1") } ?? !responded)
+    }
+}
+
+/// Finds connections that receive nothing while others keep working.
+struct ConnectionHealthMonitor {
+    private var stalledRounds: [Int: Int] = [:]
+
+    mutating func sample(progress: [Int: Int64], rounds: Int) -> [Int] {
+        guard progress.values.contains(where: { $0 > 0 }) else {
+            stalledRounds.removeAll()
+            return []
+        }
+        var dead: [Int] = []
+        var next: [Int: Int] = [:]
+        for (connection, bytes) in progress where bytes == 0 {
+            let count = stalledRounds[connection, default: 0] + 1
+            if count >= rounds { dead.append(connection) } else { next[connection] = count }
+        }
+        stalledRounds = next
+        return dead.sorted()
+    }
 }
 
 func isRetryableConnectionError(_ error: Error) -> Bool {
@@ -228,7 +340,11 @@ private final class SegmentTransfer {
     var session = 0
     let index: Int
     let start: Int64
-    let end: Int64
+    /// `end` moves down when the tail is handed to another request; the server still sends `requestedEnd`.
+    var end: Int64
+    let requestedEnd: Int64
+    var truncated = false
+    var healthBytes: Int64?
     let poolIndex: Int?
     var written: Int64
     var lastSync: Int64
@@ -243,6 +359,7 @@ private final class SegmentTransfer {
         self.index = index
         self.start = start
         self.end = end
+        self.requestedEnd = end
         self.poolIndex = poolIndex
         self.written = written
         self.lastSync = written
@@ -267,6 +384,11 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private let completed: (ParallelResult) -> Void
     private let queue = OperationQueue()
     private var sessions: [URLSession] = []
+    private let sessionConfiguration: URLSessionConfiguration
+    private var climber: ConnectionClimber?
+    private var protocolSession: URLSession?
+    /// nil until the protocol probe answers; treated like HTTP/1.1 until then.
+    private var isHTTP1: Bool? = false
     private var active: [ObjectIdentifier: SegmentTransfer] = [:]
     private var nextTransferID = 0
     private var sizes: [Int64]
@@ -281,6 +403,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     private var speedMonitor: LinkPoolSpeedMonitor?
     private var slowConnectionMonitor = SlowConnectionMonitor()
     private var slowReconnects: [Int: Int] = [:]
+    private var healthMonitor = ConnectionHealthMonitor()
+    private var retiredSessions = 0
     private var adaptiveConcurrency: AdaptiveCloudConcurrency?
     private let notice: (String) -> Void
     private var playbackWindow: StoredRange?
@@ -313,7 +437,13 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         self.notice = notice
         self.completed = completed
         self.sizes = Array(repeating: 0, count: segments.count)
+        self.sessionConfiguration = configuration
         super.init()
+        // Up to four requests get one connection each, so the protocol makes no difference.
+        if cloudCookies != nil, connectionLimit > 4 {
+            climber = ConnectionClimber(maximum: connectionLimit)
+            isHTTP1 = nil
+        }
         if cloudCookies != nil, item.sharedStorage == true {
             adaptiveConcurrency = AdaptiveCloudConcurrency(maximum: connectionLimit)
         }
@@ -328,22 +458,89 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             speedMonitor = LinkPoolSpeedMonitor(floor: floor)
         }
         queue.maxConcurrentOperationCount = 1
-        let sessionCount = cloudCookies == nil ? 1 : cloudSessionCount(connectionLimit: connectionLimit)
-        configuration.httpMaximumConnectionsPerHost = (connectionLimit + sessionCount - 1) / sessionCount
+        configuration.httpMaximumConnectionsPerHost = cloudCookies == nil ? connectionLimit : 1
         if cloudCookies != nil {
             configuration.httpShouldSetCookies = false
             configuration.urlCredentialStorage = nil
         }
-        sessions = (0..<sessionCount).map { _ in
-            URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        addSessions()
+    }
+
+    private var connectionCount: Int {
+        guard cloudCookies != nil else { return 1 }
+        let full = climber?.count ?? connectionLimit
+        // Throttling closes connections in proportion to the streams it removes.
+        return max(1, (full * targetConnectionLimit + connectionLimit - 1) / connectionLimit)
+    }
+
+    private var streamLimit: Int {
+        isHTTP1 == false ? targetConnectionLimit : min(targetConnectionLimit, connectionCount)
+    }
+
+    private func addSessions() {
+        while sessions.count < connectionCount {
+            sessions.append(URLSession(configuration: sessionConfiguration, delegate: self, delegateQueue: queue))
+        }
+    }
+
+    private func closeIdleSessions() {
+        while sessions.count > connectionCount,
+              !active.values.contains(where: { $0.session == sessions.count - 1 }) {
+            sessions.removeLast().finishTasksAndInvalidate()
+        }
+    }
+
+    private func probeProtocol() throws {
+        guard isHTTP1 == nil, let cloudCookies else { return }
+        var probe = try request(start: 0, end: 0, poolIndex: nil)
+        probe.timeoutInterval = 15
+        let delegate = ProtocolProbe(cookies: cloudCookies) { [weak self] isHTTP1 in
+            guard let self, !self.ended, self.stopping == nil else { return }
+            self.isHTTP1 = isHTTP1
+            do {
+                try self.applyConnectionLimits()
+            } catch {
+                self.stopAll(.failed("调整下载并发失败：\(error.localizedDescription)"))
+            }
+        }
+        let session = URLSession(configuration: sessionConfiguration, delegate: delegate, delegateQueue: queue)
+        protocolSession = session
+        session.dataTask(with: probe).resume()
+        session.finishTasksAndInvalidate()
+    }
+
+    /// Cancels requests above the stream limit, or fills newly available slots.
+    private func applyConnectionLimits() throws {
+        let running = active.values.filter { !$0.reprioritized }
+        if running.count > streamLimit {
+            try sharedStorage?.flush()
+            for transfer in running.sorted(by: { $0.session > $1.session }).prefix(running.count - streamLimit) {
+                transfer.reprioritized = true
+                transfer.task.cancel()
+                rateLimiter.cancel(transfer.task)
+            }
+        } else if playbackScheduling {
+            try startPlaybackSegments()
+        }
+    }
+
+    /// Like GeZi, cuts 1 MiB tails off large requests while concurrency is reduced.
+    private func splitThrottledTransfers() {
+        guard adaptiveConcurrency?.isReduced == true, playbackWindow == nil, probeWindow == nil else { return }
+        let remaining = { (transfer: SegmentTransfer) in transfer.end - transfer.start + 1 - transfer.written }
+        for transfer in active.values.filter({ !$0.reprioritized && remaining($0) > 2_097_152 })
+            .sorted(by: { remaining($0) > remaining($1) }).prefix(8) {
+            transfer.end -= 1_048_576
         }
     }
 
     private func startTransfer(_ request: URLRequest, index: Int, start: Int64, end: Int64,
                                written: Int64, poolIndex: Int?) {
+        addSessions()
+        let usable = min(sessions.count, connectionCount)
         var load = Array(repeating: 0, count: sessions.count)
         for transfer in active.values { load[transfer.session] += 1 }
-        let session = load.indices.min { load[$0] < load[$1] } ?? 0
+        let session = load.indices.prefix(usable).min { load[$0] < load[$1] } ?? 0
         let task = sessions[session].dataTask(with: request)
         let transfer = SegmentTransfer(task: task, index: index, start: start, end: end,
                                        written: written, poolIndex: poolIndex)
@@ -383,6 +580,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 }
                 self.notifyProgress()
                 self.startSpeedTimer()
+                try self.probeProtocol()
                 if self.sharedStorage != nil {
                     if self.connectionLimit == 4 && self.adaptiveConcurrency == nil {
                         for index in self.segments.indices {
@@ -477,7 +675,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
 
     private func startPlaybackSegments() throws {
         guard let storage = sharedStorage, stopping == nil else { return }
-        while active.count < targetConnectionLimit {
+        while active.count < streamLimit {
             let reserved = storage.ranges + active.values.map { StoredRange(start: $0.start, end: $0.end + 1) }
             let chunkSize: Int64
             if playbackWindow != nil || probeWindow != nil {
@@ -508,16 +706,30 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                                              min(nextReserved, cursor + min(chunkSize, item.expected - cursor))))
                 if end > cursor { selected = (index, cursor, end - 1); break }
             }
-            guard let (index, start, end) = selected else { return }
+            guard let (index, start, end) = selected else {
+                guard splitLargestTransfer() else { return }
+                continue
+            }
             let poolIndex = linkIndex(for: index)
             startTransfer(try request(start: start, end: end, poolIndex: poolIndex),
                           index: index, start: start, end: end, written: 0, poolIndex: poolIndex)
         }
     }
 
+    /// Frees the second half of the biggest unfinished range so an idle slot can take it.
+    private func splitLargestTransfer() -> Bool {
+        guard cloudCookies != nil, playbackWindow == nil, probeWindow == nil else { return false }
+        let remaining = { (transfer: SegmentTransfer) in transfer.end - transfer.start + 1 - transfer.written }
+        guard let largest = active.values.filter({ !$0.reprioritized })
+            .max(by: { remaining($0) < remaining($1) }),
+              remaining(largest) >= 2_097_152 else { return false }
+        largest.end -= remaining(largest) / 2
+        return true
+    }
+
     private func startLegacySegments() throws {
         guard stopping == nil else { return }
-        for (index, segment) in segments.enumerated() where active.count < targetConnectionLimit {
+        for (index, segment) in segments.enumerated() where active.count < streamLimit {
             guard !active.values.contains(where: { $0.index == index }) else { continue }
             let written = sizes[index]
             guard written < segment.end - segment.start + 1 else { continue }
@@ -604,6 +816,8 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             sharedStorage = nil
         }
         sessions.forEach { $0.finishTasksAndInvalidate() }
+        protocolSession?.invalidateAndCancel()
+        protocolSession = nil
         DispatchQueue.main.async { self.completed(finalResult) }
     }
 
@@ -636,30 +850,37 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
                 let limited = self.rateLimiter.isEnabled || self.playbackWindow != nil || self.probeWindow != nil
                 let active = self.active.values.filter { !$0.reprioritized }
                 let bytes = Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0.written) })
+                var changed = false
                 if let target = self.adaptiveConcurrency?.sample(
-                    time: ProcessInfo.processInfo.systemUptime, bytes: bytes, limited: limited) {
+                    time: ProcessInfo.processInfo.systemUptime, bytes: bytes, limited: limited,
+                    streams: self.streamLimit) {
+                    self.targetConnectionLimit = target
+                    self.notice(target < self.connectionLimit
+                        ? "整体限速，已将并发调整为 \(target)；稍后会重新评估。"
+                        : "已恢复并发上限 \(target)。")
+                    changed = true
+                }
+                // Read before `sample`, which holds exclusive access to `climber`.
+                let saturated = active.count >= self.connectionCount
+                if self.isHTTP1 != nil, self.climber?.sample(
+                    time: ProcessInfo.processInfo.systemUptime, total: self.sizes.reduce(0, +),
+                    saturated: saturated,
+                    suspended: limited || self.adaptiveConcurrency?.isThrottled == true) == true {
+                    changed = true
+                }
+                if changed {
                     do {
-                        try self.sharedStorage?.flush()
-                        self.targetConnectionLimit = target
-                        self.notice(target < self.connectionLimit
-                            ? "整体限速，已将并发调整为 \(target)；稍后会重新评估。"
-                            : "已恢复并发上限 \(target)。")
-                        if self.active.count > target {
-                            for transfer in self.active.values.filter({ !$0.reprioritized })
-                                .prefix(self.active.count - target) {
-                                transfer.reprioritized = true
-                                transfer.task.cancel()
-                                self.rateLimiter.cancel(transfer.task)
-                            }
-                        } else if self.playbackScheduling {
-                            try self.startPlaybackSegments()
-                        }
+                        try self.applyConnectionLimits()
                     } catch {
                         self.storageFailure = true
                         self.stopAll(.failed("调整下载并发失败：\(error.localizedDescription)"))
                         return
                     }
                 }
+                self.splitThrottledTransfers()
+                self.closeIdleSessions()
+                // GeZi leaves HTTP/1.1 connections to the slow-connection check.
+                self.retireDeadConnections(limited: limited || self.isHTTP1 == true)
                 let slow = self.speedMonitor?.sample(time: ProcessInfo.processInfo.systemUptime,
                                                      bytes: self.sizes.reduce(0, +),
                                                      limited: limited) ?? false
@@ -707,6 +928,43 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         timer.resume()
     }
 
+    private func retireDeadConnections(limited: Bool) {
+        guard sessions.count > 1, !limited else {
+            healthMonitor = ConnectionHealthMonitor()
+            active.values.forEach { $0.healthBytes = nil }
+            return
+        }
+        var progress: [Int: Int64] = [:]
+        for transfer in active.values where !transfer.reprioritized {
+            if let previous = transfer.healthBytes {
+                progress[transfer.session, default: 0] += transfer.written - previous
+            }
+            transfer.healthBytes = transfer.written
+        }
+        let samples = adaptiveConcurrency?.baselineSamples ?? 0
+        let rounds = max(3, Int(Double(samples).squareRoot().rounded(.up)))
+        let dead = healthMonitor.sample(progress: progress, rounds: rounds)
+        guard !dead.isEmpty else { return }
+        do {
+            try sharedStorage?.flush()
+        } catch {
+            storageFailure = true
+            stopAll(.failed("保存共写文件失败：\(error.localizedDescription)"))
+            return
+        }
+        // Bounded so a server that never answers cannot cause endless reconnecting.
+        for index in dead where retiredSessions < sessions.count * 2 {
+            retiredSessions += 1
+            for transfer in active.values where transfer.session == index {
+                transfer.reprioritized = true
+                rateLimiter.cancel(transfer.task)
+            }
+            let old = sessions[index]
+            sessions[index] = URLSession(configuration: old.configuration, delegate: self, delegateQueue: queue)
+            old.invalidateAndCancel()
+        }
+    }
+
     private func notifyProgress() {
         let total = sizes.reduce(0, +)
         DispatchQueue.main.async { self.progress(total) }
@@ -736,7 +994,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             return
         }
         safe.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        safe.setValue("bytes=\(transfer.start)-\(transfer.end)", forHTTPHeaderField: "Range")
+        safe.setValue("bytes=\(transfer.start)-\(transfer.requestedEnd)", forHTTPHeaderField: "Range")
         safe.setValue(validator, forHTTPHeaderField: "If-Range")
         completionHandler(safe)
     }
@@ -818,10 +1076,10 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             guard http.statusCode == 206 else { throw ParallelError.http(http.statusCode) }
             guard let range = http.value(forHTTPHeaderField: "Content-Range"),
                   let parsed = DownloadResponsePlan.parseContentRange(range),
-                  parsed.start == transfer.start, parsed.end == transfer.end,
+                  parsed.start == transfer.start, parsed.end == transfer.requestedEnd,
                   parsed.total == item.expected,
                   http.expectedContentLength < 0 ||
-                    http.expectedContentLength == transfer.end - transfer.start + 1 else {
+                    http.expectedContentLength == transfer.requestedEnd - transfer.start + 1 else {
                 stopAll(.fallback("服务器返回的分片范围无效。"))
                 completionHandler(.cancel)
                 return
@@ -862,14 +1120,18 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let transfer = active[ObjectIdentifier(dataTask)], stopping == nil else { return }
+        guard let transfer = active[ObjectIdentifier(dataTask)], stopping == nil,
+              !transfer.truncated else { return }
         do {
             let remaining = sharedStorage != nil
-                ? transfer.end - transfer.start + 1 - transfer.written
+                ? transfer.requestedEnd - transfer.start + 1 - transfer.written
                 : segments[transfer.index].end - segments[transfer.index].start + 1 - transfer.written
             guard Int64(data.count) <= remaining else {
                 throw ParallelError.invalidFile
             }
+            // Bytes past a moved `end` belong to the request that took over the tail.
+            let data = sharedStorage != nil
+                ? data.prefix(Int(transfer.end - transfer.start + 1 - transfer.written)) : data
             if let storage = sharedStorage {
                 try storage.append(data, atOffset: transfer.start + transfer.written, segment: transfer.index)
             } else {
@@ -886,6 +1148,12 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
             if Date().timeIntervalSince(lastUpdate) >= 0.2 {
                 lastUpdate = Date()
                 notifyProgress()
+            }
+            if transfer.end < transfer.requestedEnd, transfer.written == transfer.end - transfer.start + 1 {
+                transfer.truncated = true
+                rateLimiter.cancel(dataTask)
+                dataTask.cancel()
+                return
             }
             guard !rateLimiter.consumeIfAvailable(data.count) else { return }
             dataTask.suspend()
@@ -924,7 +1192,7 @@ final class ParallelTransfer: NSObject, URLSessionDataDelegate {
         active[ObjectIdentifier(task)] = nil
         if stopping == nil {
             do {
-                if transfer.reprioritized {
+                if transfer.reprioritized || transfer.truncated {
                     if playbackScheduling { try startPlaybackSegments() }
                     else if sharedStorage != nil { try startSharedSegment(transfer.index) }
                     else { try startLegacySegments() }

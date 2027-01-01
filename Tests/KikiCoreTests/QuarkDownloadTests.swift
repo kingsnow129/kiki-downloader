@@ -689,7 +689,7 @@ struct QuarkDownloadTests {
             let ranges = SchedulingProtocol.snapshot(path).0
             if ranges.contains(where: {
                 guard let start = Int($0.dropFirst(6).split(separator: "-").first ?? "") else { return false }
-                return start > 0 && start < 4 * 1024 * 1024
+                return start > 0 && start < 1024 * 1024
             }) { break }
             if fixture.manager.items.first(where: { $0.id == id })?.status == .failed { break }
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -697,7 +697,7 @@ struct QuarkDownloadTests {
         let ranges = SchedulingProtocol.snapshot(path).0
         #expect(ranges.contains {
             guard let start = Int($0.dropFirst(6).split(separator: "-").first ?? "") else { return false }
-            return start > 0 && start < 4 * 1024 * 1024
+            return start > 0 && start < 1024 * 1024
         })
         fixture.manager.pause(id)
         let paused = try await fixture.wait(id) { $0.status == .paused || $0.status == .failed }
@@ -709,6 +709,45 @@ struct QuarkDownloadTests {
         fixture.manager.resume(id)
         let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
         #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 0x5a, count: 16 * 1024 * 1024))
+    }
+
+    @Test @MainActor
+    func idleSlotTakesOverTailOfSlowRangeWithoutCorruptingFile() async throws {
+        let service = FakeShareService()
+        let path = "/scheduler-slow-\(UUID().uuidString)"
+        await service.usePoolPath(path)
+        let fixture = try ShareFixture(service: service, size: 16 * 1024 * 1024)
+        defer {
+            SchedulingProtocol.clear(path)
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        fixture.manager.setDiskMedia(.ssd)
+        fixture.manager.shareSessionConfiguration = {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [SchedulingProtocol.self]
+            return configuration
+        }
+        let file = CloudDownloadCandidate(entry: fixture.entry, directoryID: "0", subdirectories: [])
+        #expect(fixture.manager.addDriveFiles([file], accountID: "original"))
+        let id = try #require(fixture.manager.items.first?.id)
+        // Only the first 4 MB range is slow; a request inside its second half proves it was split.
+        func tookOverTail() -> Bool {
+            SchedulingProtocol.snapshot(path).0.contains {
+                let start = Int($0.dropFirst(6).split(separator: "-").first ?? "") ?? 0
+                return start > 1024 * 1024 && start < 4 * 1024 * 1024
+            }
+        }
+        for _ in 0..<4_000 {
+            if tookOverTail() || fixture.manager.items.first?.status == .failed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(tookOverTail())
+        // The shortened request is still running and now overruns its new end.
+        SchedulingProtocol.accelerate(path)
+        let completed = try await fixture.wait(id) { $0.status == .completed || $0.status == .failed }
+        #expect(completed.status == .completed, "\(completed.error ?? "")")
+        #expect(completed.received == 16 * 1024 * 1024)
         #expect(try Data(contentsOf: #require(completed.destination)) == Data(repeating: 0x5a, count: 16 * 1024 * 1024))
     }
 
