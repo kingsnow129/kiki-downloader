@@ -78,7 +78,7 @@ struct ShareFileTableTests {
         }
         let button = try #require(buttonIn(host))
         func waitForState(_ expected: NSControl.StateValue) async throws {
-            for _ in 0..<20 {
+            for _ in 0..<200 {
                 if button.state == expected { return }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }

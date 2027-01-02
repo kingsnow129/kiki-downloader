@@ -231,7 +231,7 @@ struct ParallelDownloadTests {
         #expect(await unlimitedResult)
     }
 
-    @Test @MainActor
+    @Test(.serialized) @MainActor
     func rateLimitWorksWithHTTPAndParallelPauseResume() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

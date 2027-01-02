@@ -448,8 +448,10 @@ private actor FakeShareService: CloudDownloadService {
     var deletedIDs: [String] = []
     private var folderHeld = false
     private var beginHeld = false
+    private var cleanupHeld = false
     private var folderWaiter: CheckedContinuation<Void, Never>?
     private var beginWaiter: CheckedContinuation<Void, Never>?
+    private var cleanupWaiter: CheckedContinuation<Void, Never>?
 
     func usePlaybackPath(_ path: String) { playbackPath = path }
     func usePoolPath(_ path: String) { poolPath = path }
@@ -471,6 +473,12 @@ private actor FakeShareService: CloudDownloadService {
         beginHeld = false
         beginWaiter?.resume()
         beginWaiter = nil
+    }
+    func holdCleanup() { cleanupHeld = true }
+    func releaseCleanup() {
+        cleanupHeld = false
+        cleanupWaiter?.resume()
+        cleanupWaiter = nil
     }
 
     func configure(directForbidden: Bool = false, directFailure: Bool = false,
@@ -614,6 +622,7 @@ private actor FakeShareService: CloudDownloadService {
         deletedIDs.append(fileID)
         cleanupInProgress = true
         defer { cleanupInProgress = false }
+        if cleanupHeld { await withCheckedContinuation { cleanupWaiter = $0 } }
         if delayCleanup { try await Task.sleep(nanoseconds: 300_000_000) }
         if failCleanup { throw URLError(.networkConnectionLost) }
     }
@@ -1066,7 +1075,7 @@ struct QuarkDownloadTests {
         fixture.manager.pause(id)
     }
 
-    @Test @MainActor
+    @Test(.serialized) @MainActor
     func slowLinkPoolSwitchPreservesBufferedRanges() async throws {
         let service = FakeShareService()
         let marker = UUID().uuidString
@@ -1367,7 +1376,8 @@ struct QuarkDownloadTests {
     @Test(arguments: [CloudProvider.quark, .uc]) @MainActor
     func sharedTransferWaitsForCopyCleanup(provider: CloudProvider) async throws {
         let service = FakeShareService()
-        await service.configure(directFailure: true, delayCleanup: true)
+        await service.configure(directFailure: true)
+        await service.holdCleanup()
         let fixture = try ShareFixture(service: service, provider: provider)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let first = try fixture.add()
@@ -1379,6 +1389,7 @@ struct QuarkDownloadTests {
         let second = try fixture.add()
         try await Task.sleep(nanoseconds: 100_000_000)
         #expect(await service.beginCalls == 1)
+        await service.releaseCleanup()
         for id in [first, second] {
             let result = try await fixture.wait(id) { ($0.status == .completed && $0.cloudShare?.copiedFileID == nil)
                 || $0.status == .failed }

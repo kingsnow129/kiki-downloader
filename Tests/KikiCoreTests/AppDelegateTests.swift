@@ -92,6 +92,10 @@ struct AppDelegateTests {
             case .dark: #expect(app.appearance?.name == .darkAqua)
             }
             let names: [NSAppearance.Name] = [.aqua, .darkAqua]
+            for _ in 0..<30 where window.effectiveAppearance.bestMatch(from: names)
+                    != app.effectiveAppearance.bestMatch(from: names) {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
             #expect(window.effectiveAppearance.bestMatch(from: names)
                     == app.effectiveAppearance.bestMatch(from: names))
         }

@@ -354,8 +354,8 @@ struct DownloadStorageSettings: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        bufferMegabytes = try container.decode(Int.self, forKey: .bufferMegabytes)
-        autoClean = try container.decode(Bool.self, forKey: .autoClean)
+        bufferMegabytes = try container.decodeIfPresent(Int.self, forKey: .bufferMegabytes) ?? 0
+        autoClean = try container.decodeIfPresent(Bool.self, forKey: .autoClean) ?? true
         strictVerify = try container.decodeIfPresent(Bool.self, forKey: .strictVerify) ?? false
     }
 
