@@ -125,7 +125,20 @@ struct ParallelDownloadTests {
     }
 
     @Test
+    func clipboardDetectorOnlyReportsNewlyCopiedShares() {
+        var detector = ClipboardShareDetector()
+        let link = "链接：https://pan.quark.cn/s/abc123def456 提取码：a1b2"
+        #expect(detector.detect(changeCount: 1, enabled: true, text: { link }) == nil)
+        #expect(detector.detect(changeCount: 2, enabled: false, text: { link }) == nil)
+        #expect(detector.detect(changeCount: 2, enabled: true, text: { link }) == nil)
+        #expect(detector.detect(changeCount: 3, enabled: true, text: { "普通文字" }) == nil)
+        #expect(detector.detect(changeCount: 4, enabled: true, text: { link })?.reference.passcode == "a1b2")
+        #expect(detector.detect(changeCount: 5, enabled: true, text: { link }) == nil)
+    }
+
+    @Test
     func streamBudgetHalvesOnErrorsRecoversAndFollowsTheSpeedLimit() {
+
         var budget = StreamBudget(perConnection: 8)
         budget.connectionFailed(time: 10)
         budget.connectionFailed(time: 11)

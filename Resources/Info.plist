@@ -17,7 +17,19 @@
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>0.1.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+    </array>
+    <key>SUFeedURL</key>
+    <string>https://github.com/kingsnow129/kiki-downloader/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>a/bqOzIfWEUnAK1z99JGgd1bDLsP2hf3po9Pqrnsvy0=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

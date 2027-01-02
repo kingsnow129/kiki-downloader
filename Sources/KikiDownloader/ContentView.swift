@@ -4,7 +4,7 @@ import Vision
 import UniformTypeIdentifiers
 
 private enum SidebarSection: Hashable {
-    case downloads, tasks, accounts, diagnostics, settings
+    case downloads, tasks, accounts, diagnostics, settings, about
 }
 
 private enum DownloadTab: Hashable {
@@ -793,6 +793,7 @@ private final class SidebarState: ObservableObject {
 private final class CloudShareViewState: ObservableObject {
     @Published var shareInput = ""
     var previousShareInput = ""
+    var clipboard = ClipboardShareDetector()
     @Published var sharePasscode = ""
     @Published var shareReference: CloudShareReference?
     @Published var shareToken: String?
@@ -868,6 +869,10 @@ struct ContentView: View {
     @StateObject private var share = CloudShareViewState()
     @StateObject private var drive = CloudDriveViewState()
     @StateObject private var vlcStatus = VLCSettingsStatus()
+    @AppStorage(CloseAction.key) private var closeAction: CloseAction = .ask
+    @AppStorage("clipboardAutoParse") private var clipboardAutoParse = false
+    // macOS sends no notification for clipboard changes.
+    private static let clipboardTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         NavigationSplitView {
@@ -890,6 +895,8 @@ struct ContentView: View {
                             .tag(SidebarSection.diagnostics)
                         Label("设置", systemImage: "gearshape")
                             .tag(SidebarSection.settings)
+                        Label("关于", systemImage: "info.circle")
+                            .tag(SidebarSection.about)
                     }
                 }
                 .listStyle(.sidebar)
@@ -932,6 +939,8 @@ struct ContentView: View {
                     ResponseDiagnosticsView()
                 case .settings:
                     settingsPage
+                case .about:
+                    AboutView()
                 case .tasks:
                     DownloadTasksView(manager: manager)
                 case .downloads, .none:
@@ -984,6 +993,7 @@ struct ContentView: View {
             }
         }
         .disabled(manager.isPreparingToQuit)
+        .onReceive(Self.clipboardTimer) { _ in parseCopiedShare() }
         .onChange(of: cloudAccounts.revision) { _ in
             sidebar.directLinks = nil
             cancelShareRequest()
@@ -1974,6 +1984,21 @@ struct ContentView: View {
         share.fetchingLinks = false
     }
 
+    private func parseCopiedShare() {
+        let pasteboard = NSPasteboard.general
+        guard let found = share.clipboard.detect(
+            changeCount: pasteboard.changeCount, enabled: clipboardAutoParse,
+            text: { pasteboard.string(forType: .string) }),
+              !manager.isPreparingToQuit, !share.fetchingLinks,
+              found.reference.id != share.shareReference?.id else { return }
+        sidebar.selection = .downloads
+        sidebar.downloadTab = .share
+        share.shareInput = found.text
+        share.previousShareInput = found.text
+        share.sharePasscode = found.reference.passcode
+        parseShare()
+    }
+
     private func parseShare(saved: CloudSavedShare? = nil) {
         cancelShareRequest()
         share.shareReference = nil
@@ -2082,6 +2107,7 @@ struct ContentView: View {
         case .accounts: return "账号"
         case .diagnostics: return "日志"
         case .settings: return "设置"
+        case .about: return "关于"
         case .tasks: return "任务"
         case .downloads, .none: return "下载"
         }
@@ -2337,6 +2363,31 @@ struct ContentView: View {
 
                     VStack(alignment: .leading, spacing: 12) {
                         storageSettingsCard
+
+                        SurfaceCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Label("通用", systemImage: "macwindow")
+                                    .font(.headline)
+                                HStack(spacing: 12) {
+                                    Text("关闭窗口")
+                                        .frame(width: 70, alignment: .leading)
+                                    Picker("关闭窗口", selection: $closeAction) {
+                                        ForEach(CloseAction.allCases) { action in
+                                            Text(action.title).tag(action)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.segmented)
+                                    .fixedSize()
+                                }
+                                Toggle("复制网盘分享链接后自动解析", isOn: $clipboardAutoParse)
+                                    .toggleStyle(.checkbox)
+                                Text("开启后会读取新复制的剪贴板文字；系统可能要求允许访问剪贴板。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
 
                         SurfaceCard {
                             VStack(alignment: .leading, spacing: 12) {
